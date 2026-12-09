@@ -51,6 +51,8 @@ def test_maps_selected_original_files_from_multiple_model_roots(tmp_path, extens
     assert definitions["ComfyModelRoot0"]["type"] == "PATH"
     assert definitions["ComfyModelRoot0"]["dataFlow"] == "NONE"
     assert definitions["ComfyModelRoot0"]["userInterface"] == {"control": "HIDDEN"}
+    # Hidden parameters need a default: the Deadline Cloud library rejects the bundle otherwise.
+    assert definitions["ComfyModelRoot0"]["default"] == ""
 
 
 def test_two_model_roots_of_the_same_category_keep_separate_paths(tmp_path):

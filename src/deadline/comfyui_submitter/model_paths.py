@@ -95,6 +95,10 @@ def attach_model_paths(
                 "objectType": "DIRECTORY",
                 # Only selected files are attached, never the entire model folder.
                 "dataFlow": "NONE",
+                # The Deadline Cloud library requires a hidden parameter to have a default or a
+                # value in parameter_values.yaml, and checks this before it applies the values
+                # submitted with the job. The submitted value replaces this empty default.
+                "default": "",
                 "userInterface": {"control": "HIDDEN"},
             }
         )
