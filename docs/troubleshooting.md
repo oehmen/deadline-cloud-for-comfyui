@@ -32,7 +32,8 @@
   and a desktop.
 - When the panel says "The Deadline Cloud credentials (…) don't work (…)", check the AWS profile in
   Deadline Cloud monitor or in your Deadline Cloud configuration, then click **Check again**.
-- To switch profile, see [Limitations](../README.md#limitations).
+- To switch profile, choose it in **AWS profile**. See
+  [Job submission settings](panel.md#job-submission-settings).
 
 ### A request is refused with HTTP 403
 

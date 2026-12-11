@@ -222,6 +222,7 @@ api.handlers["/deadline/cloud/queues"] = async () => ({
 });
 api.handlers["/deadline/cloud/queue"] = async () => ({ parameters: [], storageProfiles: [] });
 api.handlers["/deadline/cloud/set-defaults"] = async () => ({});
+api.handlers["/deadline/cloud/profiles"] = async () => ({ profiles: ["(default)"], profile: "(default)" });
 api.handlers["/deadline/plan"] = async (body) => planFor(body);
 api.handlers["/deadline/jobs"] = async (body) => ({ submissionId: body.submissionId });
 await ui.loadAccount(true);
@@ -1452,6 +1453,62 @@ if (scenario === "host-form") {
   result.edited = { resetHidden: reset().hidden, sent: await sent() };
   reset().listeners.click();
   result.reset = { ...shown(), sent: await sent() };
+}
+if (scenario === "switch-profile") {
+  // Each AWS profile has its own default farm and queue in the Deadline Cloud configuration.
+  const accounts = {
+    studio: { farmId: "farm-1", queueId: "queue-1" },
+    other: { farmId: "farm-2", queueId: "queue-2" },
+  };
+  let profile = "studio";
+  api.handlers["/deadline/cloud/profiles"] = async () => ({ profiles: ["(default)", "other", "studio"], profile });
+  api.handlers["/deadline/cloud/status"] = async () => ({
+    authenticationStatus: "AUTHENTICATED",
+    profile,
+    ...accounts[profile],
+  });
+  api.handlers["/deadline/cloud/farms"] = async () => ({
+    farms: [{ farmId: accounts[profile].farmId, displayName: `${profile} farm` }],
+  });
+  api.handlers["/deadline/cloud/queues"] = async () => ({
+    queues: [{ queueId: accounts[profile].queueId, displayName: `${profile} queue` }],
+  });
+  api.handlers["/deadline/cloud/set-profile"] = async (body) => {
+    profile = body.profile;
+    return {};
+  };
+  const target = () => ({ profile: state.account?.profile, farmId: state.farmId, queueId: state.queueId });
+  await ui.loadAccount(true);
+  await settle();
+  result.profiles = state.profiles;
+  result.before = target();
+  // The AWS profile select comes first in Job submission settings, with the current one chosen.
+  installDom();
+  const { container } = renderedPanel();
+  const settings = drawer(container, "Job submission settings");
+  const selects = descendants(settings).filter((node) => node.tag === "select");
+  result.profileSelect = {
+    label: selects[0]?.getAttribute("aria-description")?.split(".")[0],
+    options: selects[0]?.children
+      .filter((node) => node instanceof NodeStub)
+      .map((option) => [text(option), option.getAttribute("selected") !== null]),
+  };
+  await ui.selectProfile("other");
+  await settle();
+  result.switchRequests = api.calls.filter(({ path }) => path === "/deadline/cloud/set-profile").map(({ body }) => body);
+  result.afterSwitch = { ...target(), switching: state.switchingProfile, canSubmit: Boolean(ui.canSubmit()) };
+  // Chosen again, it sends nothing.
+  await ui.selectProfile("other");
+  // Switched in another Deadline Cloud submitter: the next account load drops this profile's farm.
+  profile = "studio";
+  await ui.loadAccount(true);
+  await settle();
+  result.afterExternalSwitch = target();
+  // A submission in progress keeps the profile it started with.
+  state.submission = { id: "a".repeat(32), starting: false };
+  await ui.selectProfile("other");
+  result.switchRequestsTotal = api.calls.filter(({ path }) => path === "/deadline/cloud/set-profile").length;
+  result.profileWhileSubmitting = state.account?.profile;
 }
 // Exits once the result is written. Node writes to a pipe asynchronously on macOS, so exiting
 // straight away would cut off a long result, such as a request with 5,000 files.

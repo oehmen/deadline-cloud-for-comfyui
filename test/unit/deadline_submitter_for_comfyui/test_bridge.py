@@ -268,6 +268,81 @@ def test_set_defaults_saves_nothing_when_an_id_is_malformed(
     assert deadline_api.config_file.written is None
 
 
+class ProfileNotFound(Exception):
+    pass
+
+
+@pytest.fixture
+def aws_profiles(monkeypatch):
+    """boto3, with the AWS profiles in a list that the test can change or make fail."""
+    profiles = types.SimpleNamespace(names=["studio", "default", "Archive", "ods-eu-central-1"])
+
+    class Session:
+        @property
+        def available_profiles(self):
+            if isinstance(profiles.names, Exception):
+                raise profiles.names
+            return list(profiles.names)
+
+    exceptions = types.SimpleNamespace(ProfileNotFound=ProfileNotFound)
+    monkeypatch.setitem(sys.modules, "boto3", types.SimpleNamespace(Session=Session))
+    monkeypatch.setitem(sys.modules, "botocore", types.SimpleNamespace(exceptions=exceptions))
+    monkeypatch.setitem(sys.modules, "botocore.exceptions", exceptions)
+    return profiles
+
+
+def test_profiles_lists_the_default_first_as_the_librarys_dialog_does(
+    deadline_api, aws_profiles, monkeypatch, capsys
+):
+    code, events = run(monkeypatch, capsys, "profiles")
+    assert code == 0
+    assert events[-1]["data"] == {
+        # "default" is the same credentials as "(default)", so it isn't listed twice.
+        "profiles": ["(default)", "Archive", "ods-eu-central-1", "studio"],
+        "profile": "studio",
+    }
+
+
+@pytest.mark.parametrize("configured", ["", "default", "(default)"])
+def test_profiles_shows_the_default_credentials_as_default(
+    deadline_api, aws_profiles, monkeypatch, capsys, configured
+):
+    deadline_api.config_file.settings["defaults.aws_profile_name"] = configured
+    code, events = run(monkeypatch, capsys, "profiles")
+    assert code == 0
+    assert events[-1]["data"]["profile"] == "(default)"
+
+
+def test_profiles_reports_profiles_it_cant_read(deadline_api, aws_profiles, monkeypatch, capsys):
+    aws_profiles.names = ProfileNotFound("The config profile (gone) could not be found")
+    code, events = run(monkeypatch, capsys, "profiles")
+    assert code == 1
+    assert events[-1]["event"] == "error"
+    assert "Couldn't read the AWS profiles" in events[-1]["message"]
+
+
+@pytest.mark.parametrize("profile", ["ods-eu-central-1", "(default)"])
+def test_set_profile_saves_the_profile_and_returns_its_status(
+    deadline_api, aws_profiles, monkeypatch, capsys, profile
+):
+    code, events = run(monkeypatch, capsys, "set-profile", {"profile": profile})
+    assert code == 0
+    assert deadline_api.config_file.written["defaults.aws_profile_name"] == profile
+    # The status is read again, so it's the new profile's, with its farm and queue.
+    assert events[-1]["data"]["profile"] == profile
+    assert events[-1]["data"]["authenticationStatus"] == "AUTHENTICATED"
+
+
+@pytest.mark.parametrize("profile", ["gone", "default", "", None, 7, "studio]\n[other"])
+def test_set_profile_saves_nothing_for_a_profile_not_on_the_machine(
+    deadline_api, aws_profiles, monkeypatch, capsys, profile
+):
+    code, events = run(monkeypatch, capsys, "set-profile", {"profile": profile})
+    assert code == 1
+    assert events[-1]["event"] == "error"
+    assert deadline_api.config_file.written is None
+
+
 SUBMISSION = {
     "bundleDir": "/bundles/fox",
     "farmId": "farm-2",

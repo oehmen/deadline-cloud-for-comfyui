@@ -85,7 +85,7 @@ The panel in ComfyUI's sidebar has all of the job's settings. See
 
 - Windows workers can't run the job yet. See [Workers](docs/job-reference.md#workers).
 - A workflow runs as one task. See [Workflows with lists](docs/job-reference.md#workflows-with-lists).
-- The panel can't log out or switch the AWS profile it uses. Use `deadline config gui` from the
+- The panel can't log out. Use `deadline config gui` from the
   [Deadline Cloud CLI](https://github.com/aws-deadline/deadline-cloud).
 - Custom nodes are attached from your machine. See [Custom nodes](docs/attachments.md#custom-nodes).
 

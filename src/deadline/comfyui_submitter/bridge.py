@@ -69,10 +69,15 @@ def _config(request: dict[str, Any]):
 
 
 def status(request: dict[str, Any]) -> dict[str, Any]:
-    from deadline.client import api
     from deadline.client.config import config_file
 
-    config = config_file.read_config()
+    return _status(config_file.read_config())
+
+
+def _status(config: Any) -> dict[str, Any]:
+    """The profile, its defaults and whether its credentials work, from this config."""
+    from deadline.client import api
+    from deadline.client.config import config_file
 
     def setting(name: str) -> str:
         return config_file.get_setting(name, config=config)
@@ -206,6 +211,63 @@ def set_defaults(request: dict[str, Any]) -> dict[str, Any]:
             raise ValueError(f"{key} isn't a Deadline Cloud ID.")
     config_file.write_config(_config({key: request[key] for key in DEFAULT_IDS if key in request}))
     return {}
+
+
+# What the library's configuration dialog calls the default AWS credentials, and saves for them.
+DEFAULT_PROFILE = "(default)"
+
+
+def _profile_names() -> list[str]:
+    """
+    The AWS profiles the panel offers, as the library's configuration dialog lists them: the
+    default credentials first, then every profile in the AWS config and credentials files. Deadline
+    Cloud monitor adds a profile there for each monitor login.
+    """
+    import boto3
+    from botocore.exceptions import ProfileNotFound
+
+    try:
+        names = boto3.Session().available_profiles
+    except ProfileNotFound as e:
+        # Such as AWS_PROFILE naming a profile that doesn't exist.
+        raise ValueError(f"Couldn't read the AWS profiles: {e}") from e
+    return [
+        DEFAULT_PROFILE,
+        *sorted((name for name in names if name != "default"), key=str.casefold),
+    ]
+
+
+def _shown_profile(name: str) -> str:
+    """The configured profile as the panel lists it. "", "default" and "(default)" are the same."""
+    return DEFAULT_PROFILE if name in ("", "default", DEFAULT_PROFILE) else name
+
+
+def profiles(request: dict[str, Any]) -> dict[str, Any]:
+    """The AWS profiles to choose from, and the one the Deadline Cloud configuration uses."""
+    from deadline.client.config import config_file
+
+    config = config_file.read_config()
+    current = config_file.get_setting("defaults.aws_profile_name", config=config)
+    return {"profiles": _profile_names(), "profile": _shown_profile(str(current))}
+
+
+def set_profile(request: dict[str, Any]) -> dict[str, Any]:
+    """
+    Makes the request's profile the one the Deadline Cloud configuration uses, as the library's
+    configuration dialog does, and returns the status with that profile's farm and queue. The
+    configuration keeps a farm and queue for each profile. It's shared with the other Deadline Cloud
+    submitters on this machine, so they switch too.
+    """
+    from deadline.client.config import config_file
+
+    name = request.get("profile")
+    if not isinstance(name, str) or name not in _profile_names():
+        raise ValueError("Choose one of the AWS profiles on this machine.")
+    config = config_file.read_config()
+    config_file.set_setting("defaults.aws_profile_name", name, config=config)
+    config_file.write_config(config)
+    # From the config just written, so the status is the new profile's.
+    return _status(config)
 
 
 def _progress(stage: str) -> Callable[[Any], bool]:
@@ -347,6 +409,8 @@ COMMANDS: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
     "queues": queues,
     "queue": queue,
     "set-defaults": set_defaults,
+    "profiles": profiles,
+    "set-profile": set_profile,
     "submit": submit,
 }
 

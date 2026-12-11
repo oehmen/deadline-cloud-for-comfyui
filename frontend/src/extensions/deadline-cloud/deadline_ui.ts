@@ -321,6 +321,11 @@ interface State {
   account: Account | null;
   accountError: string | null;
   loggingIn: boolean;
+  // The AWS profiles on this machine, as the library's configuration dialog lists them, or null
+  // until they load or when they can't be read.
+  profiles: string[] | null;
+  // While the panel switches the AWS profile.
+  switchingProfile: boolean;
   farms: Farm[] | null;
   queues: Queue[] | null;
   // The chosen queue's environment parameters and storage profiles, once they load.
@@ -357,6 +362,8 @@ const state: State = {
   account: null,
   accountError: null,
   loggingIn: false,
+  profiles: null,
+  switchingProfile: false,
   farms: null,
   queues: null,
   queue: null,
@@ -492,6 +499,56 @@ function workflowTab(): string {
 // Loading
 
 let accountLoad: Promise<void> | null = null;
+// The AWS profile that the farm, queue and storage profile were loaded for, as shownProfile gives
+// it, or undefined before the first account load.
+let accountProfile: string | undefined;
+
+// What the library's configuration dialog calls the default AWS credentials.
+const DEFAULT_PROFILE = "(default)";
+
+// A configured AWS profile as the profile list names it. "", "default" and "(default)" are the same.
+function shownProfile(profile: string | undefined): string {
+  return !profile || profile === "default" ? DEFAULT_PROFILE : profile;
+}
+
+async function loadProfiles() {
+  try {
+    state.profiles = (await cloud<{ profiles: string[] }>("profiles")).profiles;
+  } catch {
+    // Without the list there's nothing to choose, and the account's own status says what's wrong.
+    state.profiles = null;
+  }
+  refresh("submission");
+}
+
+// Drops the farm and queue, their lists and the queue's details, which belong to the profile.
+function forgetTarget() {
+  state.farms = null;
+  state.queues = null;
+  state.cloudError = null;
+  state.farmId = "";
+  state.queueId = "";
+  forgetQueue();
+}
+
+// The artist chose an AWS profile in the AWS profile select. It's the Deadline Cloud configuration's
+// profile, so the other Deadline Cloud submitters on this machine switch too.
+export async function selectProfile(profile: string) {
+  if (state.switchingProfile || state.submission || profile === shownProfile(state.account?.profile)) {
+    return;
+  }
+  state.switchingProfile = true;
+  state.account = null;
+  forgetTarget();
+  refresh();
+  try {
+    await cloud("set-profile", { profile });
+  } catch (error) {
+    toast("error", `Couldn't switch the AWS profile: ${messageOf(error)}`, 10000);
+  }
+  state.switchingProfile = false;
+  await loadAccount(true);
+}
 
 // Where the farm, queue, storage profile and queue parameters show: Job submission settings, and
 // Submit.
@@ -504,8 +561,16 @@ export function loadAccount(force = false) {
   accountLoad = (async () => {
     state.accountError = null;
     refresh("submission");
+    // The list can't stop the account from loading, so it isn't waited for.
+    loadProfiles();
     try {
       const account = await cloud<Account>("status");
+      // The configuration keeps a farm and queue for each profile, so another profile's, such as
+      // one chosen in another Deadline Cloud submitter, are dropped for this profile's defaults.
+      if (accountProfile !== undefined && shownProfile(account.profile) !== accountProfile) {
+        forgetTarget();
+      }
+      accountProfile = shownProfile(account.profile);
       state.account = account;
       state.farmId ||= account.farmId ?? "";
       state.queueId ||= account.queueId ?? "";
@@ -1793,6 +1858,32 @@ function profileText() {
   return state.account?.profile ? ` (${state.account.profile})` : "";
 }
 
+// AWS profile, in Job submission settings, once the machine's profiles load. A configured profile
+// that isn't on this machine any more stays shown, so the select doesn't claim another one.
+function profileField() {
+  const profiles = state.profiles;
+  const current = state.account ? shownProfile(state.account.profile) : accountProfile ?? "";
+  // With only the default credentials there's nothing to choose, unless the configured profile is
+  // missing.
+  if (!profiles?.length || (profiles.length < 2 && (!current || profiles.includes(current)))) {
+    return null;
+  }
+  const options = profiles.map((profile) => [profile, profile]);
+  if (current && !profiles.includes(current)) {
+    options.unshift([current, `${current} (not on this machine)`]);
+  }
+  const control = select(options, current, selectProfile, current ? undefined : "Choose a profile");
+  if (state.switchingProfile || state.submission) {
+    control.setAttribute("disabled", "");
+  }
+  return field(
+    "AWS profile",
+    control,
+    "The Deadline Cloud monitor or AWS profile to submit with. It's the Deadline Cloud " +
+      "configuration's profile, so the other Deadline Cloud submitters on this machine switch too."
+  );
+}
+
 // The account's state, in Job submission settings: logged in, checking, not logged in, or why its
 // credentials can't be used.
 function renderAccount() {
@@ -2072,7 +2163,12 @@ function renderSubmissionSettings() {
         Boolean(state.queueError) ||
         storageProfileUnresolved() ||
         shownQueueParameters().some((parameter) => queueParameterError(parameter))));
-  return section("Job submission settings", open, loggedIn ? renderTarget() : renderAccount());
+  return section(
+    "Job submission settings",
+    open,
+    profileField(),
+    loggedIn ? renderTarget() : renderAccount()
+  );
 }
 
 // Advanced settings, with a drawer for the attachments, the timeouts, the host requirements and any
@@ -3369,7 +3465,10 @@ export function renderPanel(element: HTMLElement): () => void {
   const root = h("div", { className: "dl-root dl-panel" });
   element.append(root);
   const view = createView(root, PANEL_SECTIONS);
-  loadAccount();
+  // Read again each time the panel opens, so a profile, farm or queue chosen in another Deadline
+  // Cloud submitter or `deadline config gui` shows without restarting ComfyUI. A submission in
+  // progress keeps the account it started with.
+  loadAccount(!state.submission);
   loadPlan();
   return () => {
     views.delete(view);

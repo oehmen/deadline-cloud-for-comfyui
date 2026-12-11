@@ -60,6 +60,12 @@ ComfyUI's output directory unless you change it.
 
 <img src="images/panel-job-submission-settings.png" width="423" alt="The Job submission settings section with the farm, queue, login status, storage profile, and Conda queue environment parameters.">
 
+- **AWS profile** lists the default credentials and the profiles in your AWS config, including the
+  ones Deadline Cloud monitor adds, as `deadline config gui` does. Choosing one switches the Deadline
+  Cloud configuration's profile, so the Deadline Cloud CLI and the other Deadline Cloud submitters
+  on this machine switch too. The farm, queue and storage profile change to that profile's
+  defaults. The panel reads the configuration again each time it opens, so a profile chosen
+  elsewhere shows without restarting ComfyUI.
 - **Log in**, for a Deadline Cloud monitor profile, opens Deadline Cloud monitor on the desktop of
   the machine that runs ComfyUI, and waits up to 10 minutes for you to finish. An AWS profile
   doesn't log in through the panel.

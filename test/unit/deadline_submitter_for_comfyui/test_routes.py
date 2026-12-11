@@ -855,6 +855,37 @@ def test_set_defaults_saves_only_checked_ids_and_empty_resets(comfy, monkeypatch
     assert request["request"] == {**DEFAULTS, "storageProfileId": ""}
 
 
+def test_profiles_runs_the_bridge(comfy, monkeypatch):
+    fake_cli(monkeypatch, comfy.tmp_path, "")
+    listed = {"profiles": ["(default)", "studio"], "profile": "studio"}
+    fake_bridge(monkeypatch, comfy.tmp_path, {"profiles": [result(listed)]})
+    status, body = run(call(comfy, "/deadline/cloud/profiles", {}))
+    assert (status, body) == (200, listed)
+
+
+def test_set_profile_sends_only_the_checked_profile(comfy, monkeypatch):
+    fake_cli(monkeypatch, comfy.tmp_path, "")
+    switched = {"profile": "studio", "authenticationStatus": "AUTHENTICATED"}
+    requests = fake_bridge(monkeypatch, comfy.tmp_path, {"set-profile": [result(switched)]})
+    status, body = run(call(comfy, "/deadline/cloud/set-profile", {"profile": "studio", "x": 1}))
+    assert (status, body) == (200, switched)
+    [request] = bridge_requests(requests)
+    assert request["request"] == {"profile": "studio"}
+
+
+@pytest.mark.parametrize(
+    "profile", ["studio]\n[other", "[studio]", "", " studio", "a" * 129, None, 7, "tab\there"]
+)
+def test_set_profile_refuses_a_malformed_name_before_the_bridge(comfy, monkeypatch, profile):
+    """The CLI config names a section after the profile, so a name can't add sections or keys."""
+    fake_cli(monkeypatch, comfy.tmp_path, "")
+    requests = fake_bridge(monkeypatch, comfy.tmp_path, {"set-profile": [result({})]})
+    status, body = run(call(comfy, "/deadline/cloud/set-profile", {"profile": profile}))
+    assert status == 400
+    assert "profile must be the name of an AWS profile" in body["error"]
+    assert not requests.exists()
+
+
 def test_dependencies_for_another_python_fall_back_to_the_cli(comfy, monkeypatch):
     """ComfyUI's Python can't load compiled modules built for other versions, so the CLI's runs."""
     write_dependencies(comfy, monkeypatch, python_versions=["2.7"])

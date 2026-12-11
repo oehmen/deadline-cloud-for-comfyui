@@ -336,6 +336,35 @@ def test_a_default_storage_profile_the_queue_doesnt_list_needs_a_choice(run_scen
     assert result["noneSent"] == ""
 
 
+def test_switching_the_aws_profile_uses_that_profiles_farm_and_queue(run_scenario):
+    """Each profile has its own defaults, so another profile's farm isn't kept or submitted to."""
+    result = run_scenario("switch-profile")
+    assert result["profiles"] == ["(default)", "other", "studio"]
+    assert result["before"] == {"profile": "studio", "farmId": "farm-1", "queueId": "queue-1"}
+    # The first select in Job submission settings, before Farm, with the current profile chosen.
+    assert result["profileSelect"] == {
+        "label": "The Deadline Cloud monitor or AWS profile to submit with",
+        "options": [["(default)", False], ["other", False], ["studio", True]],
+    }
+    assert result["switchRequests"] == [{"profile": "other"}]
+    assert result["afterSwitch"] == {
+        "profile": "other",
+        "farmId": "farm-2",
+        "queueId": "queue-2",
+        "switching": False,
+        "canSubmit": True,
+    }
+    # A profile chosen in another submitter shows on the next account load, without a restart.
+    assert result["afterExternalSwitch"] == {
+        "profile": "studio",
+        "farmId": "farm-1",
+        "queueId": "queue-1",
+    }
+    # Choosing the current profile, or any profile during a submission, sends nothing.
+    assert result["switchRequestsTotal"] == 1
+    assert result["profileWhileSubmitting"] == "studio"
+
+
 def test_attachment_changes_stay_with_their_workflow(run_scenario):
     """A file added to workflow A, or removed from it, doesn't change workflow B's job."""
     result = run_scenario("workflow-attachments")

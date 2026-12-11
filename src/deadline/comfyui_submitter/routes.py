@@ -107,7 +107,16 @@ INSTALLED_DEPENDENCIES = Path(__file__).resolve().parents[3] / "dependencies"
 # Which Pythons and CPU their compiled modules are for, written by scripts/deps_bundle.py.
 DEPENDENCIES_DESCRIPTION = INSTALLED_DEPENDENCIES / "bundle.json"
 # The bridge commands the panel can run directly.
-CLOUD_COMMANDS = ("status", "login", "farms", "queues", "queue", "set-defaults")
+CLOUD_COMMANDS = (
+    "status",
+    "login",
+    "farms",
+    "queues",
+    "queue",
+    "set-defaults",
+    "profiles",
+    "set-profile",
+)
 BRIDGE_TIMEOUT = 120
 # A first run of deadline --version can be slow, but it shouldn't hang.
 CLI_VERSION_TIMEOUT = 60
@@ -1137,6 +1146,12 @@ async def call_deadline_cloud(request: web.Request) -> web.Response:
             body = _default_ids(body)
         except SubmitError as e:
             return _error(400, str(e))
+    elif command == "set-profile":
+        try:
+            # The bridge also checks the name against the machine's AWS profiles.
+            body = {"profile": _profile_name(body)}
+        except SubmitError as e:
+            return _error(400, str(e))
     try:
         result = await _run_bridge(
             command, body, LOGIN_TIMEOUT if command == "login" else BRIDGE_TIMEOUT
@@ -1170,6 +1185,19 @@ def _default_ids(body: dict[str, Any]) -> dict[str, str]:
             raise SubmitError(f"{key} must be a Deadline Cloud {kind} ID, or empty to clear it.")
         ids[key] = value
     return ids
+
+
+# The AWS profile names the panel can choose. The CLI config names a section after the profile, so
+# a name with "]", "[" or a line break would add sections or keys of its own.
+_PROFILE_NAME = re.compile(r"[^\[\]\x00-\x1f\x7f]{1,128}")
+
+
+def _profile_name(body: dict[str, Any]) -> str:
+    """The AWS profile to switch to, checked before the bridge sees it. Raises SubmitError."""
+    name = body.get("profile")
+    if not isinstance(name, str) or not _PROFILE_NAME.fullmatch(name) or name != name.strip():
+        raise SubmitError("profile must be the name of an AWS profile.")
+    return name
 
 
 def _model_ids(value: Any) -> set[str]:
