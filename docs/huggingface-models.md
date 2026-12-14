@@ -169,6 +169,13 @@ Add a persistent volume to the fleet that runs ComfyUI, for example 200 GiB gp3 
 `/mnt/persistent` and kept 12 hours after its last use. Deadline Cloud sets
 `DEADLINE_PERSISTENT_MOUNT` to the mount path, and the job reads it from there.
 
+- Size the volume's throughput for the models. A worker that starts with the files already on the
+  volume still has to read them, and the volume's throughput is the limit: measured with direct
+  reads, a volume at 125 MiB/s gave 132 MiB/s, so a 26.7 GB set of models took about 3.3 minutes to
+  load, longer than the download that the volume saved. At `throughputMiB: 500` (with `iops` at
+  least four times that, such as 3000 for 500) the same reads ran at 569 MiB/s. After you change the
+  value, a new attachment shows it in `get-volume` at once, but the speed came 20 to 30 minutes
+  later in my test.
 - A volume is attached to one worker at a time, so two workers never write the same files, and a
   download doesn't need a lock between workers. The download still takes a lock on each file, in
   case a second session on the same worker asks for the same model.
