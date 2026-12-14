@@ -172,8 +172,12 @@ Add a persistent volume to the fleet that runs ComfyUI, for example 200 GiB gp3 
 - A volume is attached to one worker at a time, so two workers never write the same files, and a
   download doesn't need a lock between workers. The download still takes a lock on each file, in
   case a second session on the same worker asks for the same model.
-- Any free volume of the fleet in the same Availability Zone goes to a new worker, so a worker
-  doesn't always get the volume it had. The first jobs after a scale-out can download again.
+- A volume belongs to one Availability Zone, and a Spot fleet places a new worker in any of them.
+  A worker that lands in another zone than the free volumes gets a new, empty volume, so its first
+  job downloads the models again (measured on `ahindy-comfyui-gpu-linux`: the second worker landed
+  in `euc1-az2` while the volume with the models was in `euc1-az3`). After each zone's volume has
+  run one job, a new worker reuses the models whichever zone it lands in, until the volume is
+  deleted after its time to live. A worker also doesn't always get the volume it had before.
 - The home directory of the job user is on the volume too, so the conda environment of the `comfy`
   package is reused as well.
 - Nothing deletes files from the volume to make room. When a model doesn't fit in the free space
