@@ -55,7 +55,9 @@ def redact(text):
 def log(message):
     # Every line starts with "hf: ", so a model name can't write an OpenJD control line.
     text = redact(str(message)).replace("\r", " ").replace("\n", " | ")
-    print("hf: " + text, flush=True)
+    # One write, so lines from the download threads don't mix.
+    sys.stdout.write("hf: " + text + "\n")
+    sys.stdout.flush()
 
 
 def safe_parts(value):
