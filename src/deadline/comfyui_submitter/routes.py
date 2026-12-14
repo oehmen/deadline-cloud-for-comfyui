@@ -31,10 +31,12 @@ from aiohttp import web
 from server import PromptServer
 from yarl import URL
 
+from . import hf_models
 from .get_local_assets import (
     LocalAssets,
     find_workflow_local_models,
     get_local_assets,
+    model_id,
     model_name,
     node_pack_size,
     stage_local_models,
@@ -49,6 +51,8 @@ from .submit import (
     PICKER_KINDS,
     SubmitError,
     TaskLists,
+    _dump_template,
+    _workflow_nodes,
     check_cli_version,
     check_item_range,
     check_job_settings,
@@ -177,6 +181,10 @@ class _Prepared:
     attaches_models: bool = True
     found_models: set[str] = field(default_factory=set)
     removed_models: set[str] = field(default_factory=set)
+    # The models the worker downloads from Hugging Face instead of attaching: the job's download
+    # list, and their names, which aren't warned about as missing.
+    hf_downloads: list[dict[str, Any]] = field(default_factory=list)
+    hf_names: set[str] = field(default_factory=set)
     # The custom node packs the workflow uses, by folder or file name.
     local_nodes: dict[str, Path] = field(default_factory=dict)
     installed_nodes: _InstalledNodes | None = None
@@ -673,6 +681,70 @@ def _stage_prepared(
     )
 
 
+def _plan_hf_downloads(
+    prepared: _Prepared,
+    body: dict[str, Any],
+    workflow: dict[str, Any],
+    template: Path,
+    bundle_dir: Path,
+    config: dict[str, Any],
+) -> None:
+    """
+    Moves the local models that match their Hugging Face file out of the attachments and into the
+    job's download list. Any failure leaves the models attached, so the job still has them.
+    """
+    try:
+        mode = hf_models.match_mode(config)
+        if mode == "off" or not prepared.local_models:
+            return
+        bundle_template = bundle_dir / (
+            "template.json" if template.suffix.lower() == ".json" else "template.yaml"
+        )
+        if not hf_models.supports_downloads(read_job_template(bundle_template)):
+            return
+        urls = hf_models.model_urls(_workflow_nodes(body.get("ui_workflow")))
+        if not any(hf_models.parse_hf_url(url) for url in urls.values()):
+            return
+        cache = hf_models.HashCache(
+            Path(folder_paths.get_user_directory()) / "deadline_hf_hash_cache.json"
+        )
+        entries, skipped = hf_models.plan_downloads(
+            prepared.local_models,
+            prepared.model_directories,
+            urls,
+            mode,
+            token=hf_models.hf_token(),
+            cache=cache,
+        )
+        for key, reason in skipped.items():
+            logger.info("Attaching %s instead of downloading it from Hugging Face: %s", key, reason)
+        if not entries or not _embed_hf_downloads(bundle_template, entries):
+            return
+        for entry in entries:
+            key = model_id(entry["directory"], entry["name"])
+            prepared.local_models.pop(key, None)
+            prepared.model_directories.pop(key, None)
+            prepared.hf_names.add(entry["name"])
+        prepared.hf_downloads = entries
+        logger.info("%d models download from Hugging Face on the worker", len(entries))
+    except Exception:
+        logger.exception("Couldn't plan the Hugging Face downloads, so the models are attached")
+
+
+def _embed_hf_downloads(template: Path, entries: list[dict[str, Any]]) -> bool:
+    """Writes the download list into the bundle's job template. False leaves the template as it was."""
+    document = read_job_template(template)
+    if not hf_models.apply_download_list(document, entries):
+        return False
+    text = (
+        json.dumps(document, indent=2)
+        if template.suffix.lower() == ".json"
+        else _dump_template(document)
+    )
+    write_private_text(template, text)
+    return True
+
+
 def _stage_local_models(
     models: dict[str, Path], directories: dict[str, str], model_dir: Path
 ) -> dict[str, Path]:
@@ -735,7 +807,7 @@ def _model_warnings(
     Warnings for loaded models that aren't attached, one for each reason. attached is by model
     ID. Only a model with no file on this machine gets the advice to put it in the models folder.
     """
-    names = {model_name(key) for key in attached}
+    names = {model_name(key) for key in attached} | prepared.hf_names
     unattached = [name for name in workflow_models(workflow) if name not in names]
     if not unattached:
         return []
@@ -1326,6 +1398,11 @@ async def _build_bundle(
             logger.warning("Couldn't mark %s to delete after submitting", _log_value(bundle_dir))
     _exclude_local_models(prepared, excluded_models, workflow)
     _exclude_local_nodes(prepared, excluded_nodes)
+    # Models that are public on Hugging Face are left out of the attachments, and the worker
+    # downloads them.
+    await asyncio.to_thread(
+        _plan_hf_downloads, prepared, body, workflow, template, bundle_dir, config
+    )
     # The job ignores attached packs with Attach Custom Nodes off, so they aren't uploaded.
     attach_nodes = _attaches_nodes(definitions, parameters)
     # Copying models and custom nodes can take a while when the bundle is on another volume.

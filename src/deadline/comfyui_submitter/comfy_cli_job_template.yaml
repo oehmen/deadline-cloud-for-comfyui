@@ -269,6 +269,10 @@ jobEnvironments:
         if [ -s "$MODEL_PATHS" ]; then
             MODEL_PATH_FILES+=("$MODEL_PATHS")
         fi
+        # The HuggingFaceModels environment, which ran first, lists the models it downloaded.
+        if [ -n "${COMFYUI_HF_MODEL_PATHS:-}" ] && [ -s "$COMFYUI_HF_MODEL_PATHS" ]; then
+            MODEL_PATH_FILES+=("$COMFYUI_HF_MODEL_PATHS")
+        fi
         if [ -n "$COMFYUI_EXTRA_MODEL_PATHS_CONFIG" ]; then
             MODEL_PATH_FILES+=("$COMFYUI_EXTRA_MODEL_PATHS_CONFIG")
         fi

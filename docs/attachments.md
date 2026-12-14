@@ -3,7 +3,9 @@
 The submitter finds the input files, models and custom node packs the workflow uses, and
 attaches them to the job as
 [job attachments](https://docs.aws.amazon.com/deadline-cloud/latest/userguide/storage-job-attachments.html)
-from this machine. The job doesn't download models or custom nodes from the internet. Anyone who
+from this machine. The job doesn't download custom nodes from the internet, and on this fork it
+downloads only the models that are public on Hugging Face (see
+[Models from Hugging Face](huggingface-models.md)). Anyone who
 can use the queue can read them: see [What the job shares](security.md#what-the-job-shares).
 
 Check and change what the job attaches under
