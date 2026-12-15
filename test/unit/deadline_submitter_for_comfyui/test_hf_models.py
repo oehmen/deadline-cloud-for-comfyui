@@ -664,3 +664,57 @@ def test_the_token_is_not_in_the_environment_the_job_gets(template: dict[str, An
     assert "openjd_env: HF" not in text and "openjd_env: COMFYUI_HF_TOKEN" not in text
     assert "parameterDefinitions" not in environment
     assert not any("oken" in str(p.get("name", "")) for p in template["parameterDefinitions"])
+
+
+# --- the short-lived HEAD cache ----------------------------------------------------------------
+
+
+def test_a_good_head_answer_is_kept_for_a_few_minutes(monkeypatch: pytest.MonkeyPatch) -> None:
+    hf_models.clear_head_cache()
+    calls: list[str] = []
+
+    def head(ref: HFRef, token: str | None = None, **kwargs: Any) -> HFRemote | None:
+        calls.append(ref.path)
+        return remote(10)
+
+    monkeypatch.setattr(hf_models, "head_remote", head)
+    ref = HFRef("a/b", "main", "f.sft")
+    assert hf_models.cached_head(ref) == remote(10)
+    assert hf_models.cached_head(ref) == remote(10)
+    assert calls == ["f.sft"]
+    now = hf_models.time.monotonic()
+    monkeypatch.setattr(hf_models.time, "monotonic", lambda: now + hf_models._HEAD_TTL_SECONDS + 1)
+    hf_models.cached_head(ref)
+    assert calls == ["f.sft", "f.sft"]
+    hf_models.clear_head_cache()
+
+
+def test_a_missing_answer_is_asked_again(monkeypatch: pytest.MonkeyPatch) -> None:
+    hf_models.clear_head_cache()
+    calls: list[str] = []
+
+    def head(ref: HFRef, token: str | None = None, **kwargs: Any) -> HFRemote | None:
+        calls.append("x")
+        return None
+
+    monkeypatch.setattr(hf_models, "head_remote", head)
+    ref = HFRef("a/b", "main", "f.sft")
+    assert hf_models.cached_head(ref) is None and hf_models.cached_head(ref) is None
+    assert len(calls) == 2
+
+
+def test_the_cache_tells_a_request_with_a_token_from_one_without(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A gated file answers differently with and without a token, so the answers are kept apart.
+    The key holds only whether there was a token, never its value."""
+    hf_models.clear_head_cache()
+    monkeypatch.setattr(
+        hf_models, "head_remote", lambda ref, token=None, **k: remote(10) if token else None
+    )
+    ref = HFRef("a/b", "main", "f.sft")
+    assert hf_models.cached_head(ref, None) is None
+    assert hf_models.cached_head(ref, "hf_secret123") == remote(10)
+    assert hf_models.cached_head(ref, None) is None
+    assert not any("hf_secret123" in repr(key) for key in hf_models._head_answers)
+    hf_models.clear_head_cache()

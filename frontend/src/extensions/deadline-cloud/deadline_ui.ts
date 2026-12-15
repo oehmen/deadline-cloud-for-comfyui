@@ -111,6 +111,9 @@ interface Plan {
   // id is the model's folder and name, such as checkpoints/sd.safetensors. Two models can share a
   // name in different folders.
   localModels?: { id: string; name: string; directory: string | null; path: string }[];
+  // The models the worker downloads from Hugging Face, so they aren't in localModels and the
+  // artist can't remove them. size is in bytes.
+  downloadedModels?: { id: string; name: string; directory: string | null; path: string; size: number; repo: string }[];
   localNodes?: LocalNode[];
   warnings?: string[];
   nodeWarnings?: string[];
@@ -3043,6 +3046,7 @@ function renderAttachmentList() {
     }
   }
   const localModels = state.plan.localModels ?? [];
+  const downloadedModels = state.plan.downloadedModels ?? [];
   const localNodes = attachesNodes() ? state.plan.localNodes ?? [] : [];
   // Each change re-renders Submit too, which checks the job again.
   const remove = (row: Row) => () => {
@@ -3110,6 +3114,27 @@ function renderAttachmentList() {
   };
   const add = (kind: string, key: keyof PathLists) => () => chooseAttachments(kind, key);
   return [
+    downloadedModels.length
+      ? h(
+          "div",
+          { className: "dl-muted" },
+          "Downloaded from Hugging Face on the worker, not uploaded:"
+        )
+      : null,
+    downloadedModels.length
+      ? h(
+          "ul",
+          { className: "dl-files", "data-dl-scroll": "downloaded" },
+          downloadedModels.map((model) =>
+            h(
+              "li",
+              { title: `${model.repo}\n${model.path}` },
+              icon("cloud-download"),
+              h("span", { className: "dl-path" }, `${model.id} (${formatSize(model.size)})`)
+            )
+          )
+        )
+      : null,
     localModels.length
       ? h(
           "ul",

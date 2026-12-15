@@ -228,13 +228,23 @@ def test_a_template_without_the_hook_attaches_its_models(comfy, monkeypatch, mod
     assert sorted(attached(bundle)) == sorted(str(p) for p in models.values())
 
 
-def test_a_model_the_artist_removed_is_neither_attached_nor_downloaded(
+def test_removing_a_downloaded_model_from_an_older_panel_does_not_drop_it(
     comfy, monkeypatch, models
 ) -> None:
+    """The panel doesn't offer to remove a downloaded model. A request that does anyway is ignored,
+    since removing it would leave the job without the model: it is neither attached nor downloaded.
+    """
     bundle = build(comfy, monkeypatch, Head(GOOD), excludedModels=["vae/vae.safetensors"])
-    assert [e["name"] for e in downloads(bundle)] == ["sd15.safetensors"]
+    assert [e["name"] for e in downloads(bundle)] == ["sd15.safetensors", "vae.safetensors"]
     assert str(models["vae"]) not in attached(bundle)
-    assert any("vae.safetensors won't be attached" in w for w in bundle.warnings)
+    assert bundle.warnings == []
+
+
+def test_a_removed_attached_model_is_still_left_out(comfy, monkeypatch, models) -> None:
+    bundle = build(comfy, monkeypatch, Head(GOOD), excludedModels=["loras/style.safetensors"])
+    assert [e["name"] for e in downloads(bundle)] == ["sd15.safetensors", "vae.safetensors"]
+    assert str(models["loras"]) not in attached(bundle)
+    assert any("style.safetensors won't be attached" in w for w in bundle.warnings)
 
 
 def test_the_workstations_token_asks_huggingface_but_never_reaches_the_bundle(
@@ -249,3 +259,97 @@ def test_the_workstations_token_asks_huggingface_but_never_reaches_the_bundle(
         if path.is_file():
             assert token not in path.read_text(encoding="utf-8", errors="ignore"), path.name
     assert token not in json.dumps(bundle.values)
+
+
+# --- the panel's plan ---------------------------------------------------------------------------
+
+
+def plan(
+    comfy, monkeypatch, head: Head, config: dict[str, Any] | None = None, token: str | None = None
+):
+    monkeypatch.setattr(hf_models, "head_remote", head)
+    monkeypatch.setattr(hf_models, "hf_token", lambda: token)
+    hf_models.clear_head_cache()
+    monkeypatch.setattr(comfy.routes, "load_config", lambda: config or {})
+    body = {"workflow": WORKFLOW, "ui_workflow": UI_WORKFLOW, "name": "hf"}
+    return comfy.routes._plan(body, WORKFLOW, submit.JOB_TEMPLATE)
+
+
+def test_the_plan_lists_downloaded_models_apart_from_attached_ones(
+    comfy, monkeypatch, models
+) -> None:
+    result = plan(comfy, monkeypatch, Head(GOOD))
+    assert [m["id"] for m in result["downloadedModels"]] == [
+        "checkpoints/sd15.safetensors",
+        "vae/vae.safetensors",
+    ]
+    assert result["downloadedModels"][0] == {
+        "id": "checkpoints/sd15.safetensors",
+        "name": "sd15.safetensors",
+        "directory": "checkpoints",
+        "path": str(models["checkpoints"]),
+        "size": 100,
+        "repo": "Comfy-Org/sd15",
+    }
+    # Only the model without a Hugging Face URL is attached.
+    assert [m["id"] for m in result["localModels"]] == ["loras/style.safetensors"]
+    assert result["warnings"] == []
+
+
+def test_the_plan_matches_what_the_bundle_does(comfy, monkeypatch, models) -> None:
+    head = Head({**GOOD, "vae.safetensors": HFRemote(41, "b" * 64, "a" * 40)})
+    result = plan(comfy, monkeypatch, head)
+    bundle = build(comfy, monkeypatch, head)
+    planned = {m["id"] for m in result["downloadedModels"]}
+    assert planned == {f"{e['directory']}/{e['name']}" for e in downloads(bundle)}
+    assert {m["id"] for m in result["localModels"]} == {
+        "vae/vae.safetensors",
+        "loras/style.safetensors",
+    }
+
+
+@pytest.mark.parametrize("config", [{"huggingface_match": "off"}])
+def test_the_plan_with_the_setting_off_attaches_everything(
+    comfy, monkeypatch, models, config
+) -> None:
+    head = Head(GOOD)
+    result = plan(comfy, monkeypatch, head, config)
+    assert result["downloadedModels"] == []
+    assert len(result["localModels"]) == 3
+    assert head.calls == []
+
+
+def test_the_plan_attaches_models_when_huggingface_cannot_be_asked(
+    comfy, monkeypatch, models
+) -> None:
+    result = plan(comfy, monkeypatch, Head({}))
+    assert result["downloadedModels"] == []
+    assert len(result["localModels"]) == 3
+
+
+def test_a_failing_check_does_not_break_the_plan(comfy, monkeypatch, models) -> None:
+    def broken(ref: HFRef, token: str | None = None, **kwargs: Any) -> HFRemote | None:
+        raise RuntimeError("boom")
+
+    result = plan(comfy, monkeypatch, broken)  # type: ignore[arg-type]
+    assert result["downloadedModels"] == []
+    assert len(result["localModels"]) == 3
+
+
+def test_the_plan_asks_huggingface_once_for_repeated_plans(comfy, monkeypatch, models) -> None:
+    head = Head(GOOD)
+    plan(comfy, monkeypatch, head)
+    first = len(head.calls)
+    # The panel asks again when a setting changes. The answers are kept, so no new requests.
+    comfy.routes._plan(
+        {"workflow": WORKFLOW, "ui_workflow": UI_WORKFLOW, "name": "hf"},
+        WORKFLOW,
+        submit.JOB_TEMPLATE,
+    )
+    assert first == 2 and len(head.calls) == first
+
+
+def test_the_plan_does_not_write_a_bundle_or_change_the_models(comfy, monkeypatch, models) -> None:
+    plan(comfy, monkeypatch, Head(GOOD))
+    assert not (comfy.tmp_path / "user" / "deadline_submissions").exists()
+    assert all(path.exists() for path in models.values())

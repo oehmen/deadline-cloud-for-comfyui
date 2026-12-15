@@ -26,6 +26,7 @@ import json
 import logging
 import os
 import re
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -226,6 +227,30 @@ def _remote_from_headers(headers: Any) -> HFRemote | None:
     if etag.startswith("w/"):
         etag = etag[2:].strip('"')
     return HFRemote(int(size_text), etag if _SHA256.fullmatch(etag) else None, commit)
+
+
+# The panel asks for its plan each time the workflow or a setting changes. Each model would cost a
+# HEAD request every time, so a good answer is kept for a few minutes. An answer of None is not
+# kept, so a model that Hugging Face couldn't be asked about is asked again.
+_HEAD_TTL_SECONDS = 300.0
+_head_answers: dict[tuple[str, str, str, bool], tuple[float, HFRemote]] = {}
+
+
+def cached_head(ref: HFRef, token: str | None = None) -> HFRemote | None:
+    """head_remote, with a good answer kept for a few minutes. Never keeps the token itself."""
+    key = (ref.repo, ref.revision, ref.path, bool(token))
+    now = time.monotonic()
+    kept = _head_answers.get(key)
+    if kept is not None and now - kept[0] < _HEAD_TTL_SECONDS:
+        return kept[1]
+    answer = head_remote(ref, token)
+    if answer is not None:
+        _head_answers[key] = (now, answer)
+    return answer
+
+
+def clear_head_cache() -> None:
+    _head_answers.clear()
 
 
 class HashCache:
