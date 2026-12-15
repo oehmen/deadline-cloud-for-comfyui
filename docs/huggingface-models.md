@@ -212,5 +212,6 @@ aren't secret.
 |---|---|
 | `Models download without a token` | The secret couldn't be read: it doesn't exist, the queue role isn't allowed, or the worker has neither boto3 nor the `aws` CLI. A public repo still works. |
 | `Hugging Face refused the download (HTTP 401)` | The repo is gated or private, and there is no token or it has no access. Accept the repo's terms with the token's account. |
+| `Hugging Face refused the download (HTTP 403)` | The token is valid, but its account hasn't accepted the gated repo's terms ("not in the authorized list"). Log in to Hugging Face as that account, accept the terms on the model page, and resubmit. The token needs no change. |
 | `Not enough free space` | The persistent volume is full. See [The fleet's persistent volume](#the-fleets-persistent-volume). |
 | `The fleet has no writable persistent volume` | The fleet has no persistent volume. The models download to the session, and the next job downloads them again. |
