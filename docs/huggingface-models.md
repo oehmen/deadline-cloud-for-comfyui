@@ -77,12 +77,24 @@ aws secretsmanager create-secret --region <farm-region> `
 Remove-Item $file
 ```
 
-With bash:
+With Bash, set `AWS_REGION` to the farm region first. The CLI accepts a plain token file.
 
 ```bash
-aws secretsmanager create-secret --region <farm-region> \
-  --name deadline-cloud/comfyui/huggingface \
-  --secret-string "{\"HF_TOKEN\":\"$HF_TOKEN\"}"
+(
+  set -e
+  set +x
+  umask 077
+  file=$(mktemp)
+  trap 'rm -f -- "$file"' EXIT
+  read -r -s -p 'Hugging Face token: ' token
+  printf '\n'
+  test -n "$token"
+  printf '%s' "$token" > "$file"
+  unset token
+  aws secretsmanager create-secret --region "${AWS_REGION:?Set AWS_REGION}" \
+    --name deadline-cloud/comfyui/huggingface \
+    --secret-string "file://$file"
+)
 ```
 
 Don't paste the token into a command line you keep in your shell history. To change it later, use
@@ -136,8 +148,7 @@ aws iam put-role-policy --role-name <queue-role-name> \
   --policy-name ComfyUIHuggingFaceSecret --policy-document file://policy.json
 ```
 
-On a farm that Terraform manages with `terraform-modules-studio-infra`, add the policy's ARN to
-`queues[*].additional_policy_arns` of the `deadline-cloud` module.
+For a managed deployment, add this permission to the queue role in your infrastructure code.
 
 If the secret uses a customer-managed KMS key, the queue role also needs `kms:Decrypt` on that
 key. The default `aws/secretsmanager` key needs nothing more.
@@ -175,14 +186,13 @@ Add a persistent volume to the fleet that runs ComfyUI, for example 200 GiB gp3 
   load, longer than the download that the volume saved. At `throughputMiB: 500` (with `iops` at
   least four times that, such as 3000 for 500) the same reads ran at 569 MiB/s. After you change the
   value, a new attachment shows it in `get-volume` at once, but the speed came 20 to 30 minutes
-  later in my test.
+  later in a throughput test.
 - A volume is attached to one worker at a time, so two workers never write the same files, and a
   download doesn't need a lock between workers. The download still takes a lock on each file, in
   case a second session on the same worker asks for the same model.
 - A volume belongs to one Availability Zone, and a Spot fleet places a new worker in any of them.
   A worker that lands in another zone than the free volumes gets a new, empty volume, so its first
-  job downloads the models again (measured on `ahindy-comfyui-gpu-linux`: the second worker landed
-  in `euc1-az2` while the volume with the models was in `euc1-az3`). After each zone's volume has
+  job downloads the models again. After each zone's volume has
   run one job, a new worker reuses the models whichever zone it lands in, until the volume is
   deleted after its time to live. A worker also doesn't always get the volume it had before.
 - The home directory of the job user is on the volume too, so the conda environment of the `comfy`

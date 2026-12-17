@@ -34,7 +34,7 @@ the exception narrow:
 - The token is only read on the worker from AWS Secrets Manager with the queue
   role. Never put it in a job parameter, in `openjd_env`, on a command line or
   in a log.
-- Don't send this to upstream without asking Johannes.
+- Get maintainer approval before proposing this change upstream.
 
 Declare GitHub Actions permissions explicitly. Third-party actions use full
 commit SHA pins. Shared AWS Deadline Cloud workflows use
