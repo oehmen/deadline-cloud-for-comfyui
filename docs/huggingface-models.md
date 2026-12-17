@@ -29,9 +29,11 @@ Later jobs on the same fleet reuse the file.
    `directory`, `name`, `repo`, `path`, `revision`, `size` and `sha256`. `revision` is the
    commit, not `main`, so a later change on Hugging Face doesn't change the job.
 4. The job template gets a `HuggingFaceModels` job environment that runs before ComfyUI starts.
-   It reads the token (see below), downloads each file to `$DEADLINE_PERSISTENT_MOUNT/hf-models/
-   <repo>/<revision>/<path>`, checks the size and the SHA-256, and skips a file that is already
-   there with the right size.
+   The worker verifies size and, when available, SHA-256. It stores verified bytes under
+   `$DEADLINE_PERSISTENT_MOUNT/hf-models/.sha256/<digest>` and hard-links each revision to
+   that file. A verification record tracks the inode, size and modification time. A missing
+   or changed record triggers a new hash check. Files without a digest use size-only reuse
+   within a revision. Old revision-only caches may require a fresh download.
 5. It links each file as `<folder>/<name>` in the session and writes `hf_model_paths.yaml`, which
    the ComfyUI server environment passes to ComfyUI with `--extra-model-paths-config`, next to the
    `extra_model_paths.yaml` of the attached models. The workflow loads the models by the names it
@@ -58,7 +60,7 @@ Set it with the environment variable `COMFYUI_DEADLINE_HF_MATCH`, or `huggingfac
 `deadline_cloud_submitter.json`. See [Configuration](configuration.md).
 
 A file of the same size that differs is rare for a model file, but a retrained model can keep the
-size. Use `sha256` when that matters. The worker checks the SHA-256 of what it downloads whichever
+size. Use `sha256` when that matters. The worker checks the SHA-256 when available whichever
 mode you use, so the job always gets the file at the pinned commit.
 
 ## Store the token once
@@ -202,8 +204,8 @@ Add a persistent volume to the fleet that runs ComfyUI, for example 200 GiB gp3 
   deleted after its time to live. A worker also doesn't always get the volume it had before.
 - The home directory of the job user is on the volume too, so the conda environment of the `comfy`
   package is reused as well.
-- Nothing deletes files from the volume to make room. When a model doesn't fit in the free space
-  (with 1 GB to spare), the job fails with a message that names the model and the free space. Make
+- Before starting parallel downloads the worker checks that all distinct missing files fit
+  with 1 GiB to spare. It checks space again for each transfer. No files are evicted. Make
   the volume bigger in the fleet's configuration, or delete old files in a job that runs on the
   fleet. Deadline Cloud deletes a whole unused volume after the time you set, and a new one starts
   empty.

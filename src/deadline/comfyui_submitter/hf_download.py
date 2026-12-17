@@ -226,20 +226,83 @@ def lock_exclusively(file):
         fcntl.flock(file, fcntl.LOCK_EX)
 
 
+def revision_path(entry, root):
+    return root.joinpath(*entry["repo"].split("/"), entry["revision"], *entry["path"].split("/"))
+
+
+def cache_path(entry, root):
+    if entry["sha256"]:
+        return root / ".sha256" / entry["sha256"]
+    return revision_path(entry, root)
+
+
+def fingerprint(path):
+    stat = path.stat()
+    return f"{stat.st_ino}:{stat.st_size}:{stat.st_mtime_ns}"
+
+
+def reusable(path, entry):
+    """Trust a verified, unchanged blob, or verify unmarked content before reuse."""
+    if not path.is_file() or path.stat().st_size != entry["size"]:
+        return False
+    if not entry["sha256"]:
+        return True
+    stamp = path.with_suffix(".verified")
+    identity = fingerprint(path)
+    try:
+        if stamp.read_bytes() == identity.encode():
+            return True
+    except FileNotFoundError:
+        pass
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        while chunk := stream.read(CHUNK):
+            digest.update(chunk)
+    if digest.hexdigest() != entry["sha256"] or identity != fingerprint(path):
+        return False
+    stamp.write_text(identity, encoding="ascii")
+    return True
+
+
+def check_space(entries, root):
+    """Budget once for distinct missing files before parallel transfers start."""
+    missing = {}
+    for entry in entries:
+        dest = cache_path(entry, root)
+        if dest not in missing and not reusable(dest, entry):
+            missing[dest] = entry["size"]
+    required = sum(missing.values())
+    if missing and shutil.disk_usage(root).free < required + MARGIN:
+        raise Fail(f"Not enough free space in {root} for {required} bytes plus a 1 GiB reserve")
+
+
 def fetch(entry, root, token):
-    """Returns (path, seconds, downloaded bytes). A file already at its path is reused."""
+    """Keep a hard link for each revision while sharing the verified bytes."""
+    dest = cache_path(entry, root)
+    path, seconds, downloaded = fetch_blob(entry, root, token, dest)
+    revision = revision_path(entry, root)
+    if revision != path:
+        revision.parent.mkdir(parents=True, exist_ok=True)
+        if not revision.exists() or not revision.samefile(path):
+            temporary = revision.with_name(revision.name + ".link-" + os.urandom(8).hex())
+            try:
+                os.link(path, temporary)
+                os.replace(temporary, revision)
+            finally:
+                temporary.unlink(missing_ok=True)
+    return revision, seconds, downloaded
+
+
+def fetch_blob(entry, root, token, dest):
+    """Serialize transfers of the same digest across sessions on a worker."""
     size = entry["size"]
-    dest = root.joinpath(*entry["repo"].split("/"), entry["revision"], *entry["path"].split("/"))
-    if dest.is_file() and dest.stat().st_size == size:
-        log(f"Reusing {entry['repo']}/{entry['path']} ({size / 1e9:.2f} GB)")
-        return dest, 0.0, 0
     dest.parent.mkdir(parents=True, exist_ok=True)
     started = time.monotonic()
     # Another session on the same volume downloads the file once. The others wait, then reuse it.
     with open(dest.with_name(dest.name + ".lock"), "w") as lock:
         lock_exclusively(lock)
-        if dest.is_file() and dest.stat().st_size == size:
-            log(f"Reusing {entry['repo']}/{entry['path']}, downloaded by another session")
+        if reusable(dest, entry):
+            log(f"Reusing {entry['repo']}/{entry['path']}")
             return dest, time.monotonic() - started, 0
         free = shutil.disk_usage(dest.parent).free
         if free < size + MARGIN:
@@ -272,6 +335,8 @@ def fetch(entry, root, token):
             if entry["sha256"] and digest.hexdigest() != entry["sha256"]:
                 raise Fail(f"{entry['path']} doesn't have the expected SHA-256")
             os.replace(part, dest)
+            if entry["sha256"]:
+                dest.with_suffix(".verified").write_text(fingerprint(dest), encoding="ascii")
         except (OSError, urllib.error.URLError) as e:
             raise Fail(f"Couldn't download {entry['repo']}/{entry['path']}: {type(e).__name__} {e}")
         finally:
@@ -315,6 +380,7 @@ def main(argv):
         root = cache_root(session)
         root.mkdir(parents=True, exist_ok=True)
         log(f"{len(entries)} models from Hugging Face into {root}")
+        check_space(entries, root)
         token = read_token()
         with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
             results = list(pool.map(lambda e: fetch(e, root, token), entries))

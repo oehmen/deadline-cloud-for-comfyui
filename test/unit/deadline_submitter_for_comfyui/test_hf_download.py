@@ -366,11 +366,7 @@ def test_a_model_downloads_once_and_the_next_job_reuses_it(
             TOKEN,
         )
     ]
-    # Nothing is left beside it except the lock file.
-    assert sorted(p.name for p in path.parent.iterdir()) == [
-        "ae.safetensors",
-        "ae.safetensors.lock",
-    ]
+    assert path.samefile(worker.cache_path(entry(), root))
     again, _, downloaded = worker.fetch(entry(), root, TOKEN)
     assert again == path and downloaded == 0
     assert len(calls) == 1
@@ -389,7 +385,7 @@ def test_a_file_of_the_wrong_size_on_the_volume_is_downloaded_again(
     assert path.read_bytes() == DATA and len(calls) == 1
 
 
-def test_a_later_revision_is_a_different_file(
+def test_a_later_revision_shares_verified_content(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     calls: list[tuple[str, str | None]] = []
@@ -397,7 +393,34 @@ def test_a_later_revision_is_a_different_file(
     root = tmp_path / "hf-models"
     first, _, _ = worker.fetch(entry(), root, None)
     second, _, _ = worker.fetch(entry(revision="a" * 40), root, None)
-    assert first != second and len(calls) == 2
+    assert first != second and first.samefile(second) and len(calls) == 1
+
+
+def test_wrong_content_of_the_right_size_is_replaced(tmp_path, monkeypatch):
+    calls = []
+    monkeypatch.setattr(worker, "open_stream", stream_of(DATA, calls))
+    path, _, _ = worker.fetch(entry(), tmp_path, None)
+    path.write_bytes(b"x" * len(DATA))
+    os.utime(path, (1, 1))
+    repaired, _, _ = worker.fetch(entry(), tmp_path, None)
+    assert repaired.read_bytes() == DATA and len(calls) == 2
+
+
+def test_budget_counts_missing_digests_once(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        worker.shutil, "disk_usage", lambda p: types.SimpleNamespace(free=worker.MARGIN + len(DATA))
+    )
+    worker.check_space([entry(), entry(revision="a" * 40)], tmp_path)
+    with pytest.raises(worker.Fail, match="Not enough free space"):
+        worker.check_space([entry(), entry(sha256="0" * 64)], tmp_path)
+
+
+def test_no_digest_keeps_revisions_separate(tmp_path, monkeypatch):
+    calls = []
+    monkeypatch.setattr(worker, "open_stream", stream_of(DATA, calls))
+    worker.fetch(entry(sha256=""), tmp_path, None)
+    worker.fetch(entry(sha256="", revision="a" * 40), tmp_path, None)
+    assert len(calls) == 2
 
 
 @pytest.mark.parametrize(
@@ -415,7 +438,7 @@ def test_a_download_that_does_not_match_is_not_kept(
     with pytest.raises(worker.Fail, match=message):
         worker.fetch(entry(**bad), root, None)
     left = [p.name for p in root.rglob("*") if p.is_file()]
-    assert left == ["ae.safetensors.lock"]
+    assert len(left) == 1 and left[0].endswith(".lock")
 
 
 def test_a_full_volume_stops_the_job_and_deletes_nothing(
@@ -449,7 +472,7 @@ def test_a_disk_error_while_writing_is_reported_and_leaves_no_partial_file(
     root = tmp_path / "hf-models"
     with pytest.raises(worker.Fail, match="No space left"):
         worker.fetch(entry(), root, None)
-    assert [p.name for p in root.rglob("*") if p.is_file()] == ["ae.safetensors.lock"]
+    assert all(p.suffix == ".lock" for p in root.rglob("*") if p.is_file())
 
 
 # --- redirects: the token goes to huggingface.co only ------------------------------------------------
