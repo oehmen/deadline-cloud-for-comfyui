@@ -11,7 +11,7 @@ import os
 import re
 import shutil
 import sys
-from collections.abc import Collection, Iterable, Mapping
+from collections.abc import Callable, Collection, Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -1466,17 +1466,20 @@ def create_job_bundle(
     requirements: dict[str, Any] | None = None,
     sources: list[ItemSource] | None = None,
     description: str | None = None,
+    edit: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
 ) -> tuple[Path, Path]:
     """
     Creates <dest_dir>/<timestamp>_<name>/ with the job template and the API-format workflow, and
     returns the bundle directory and the workflow file. They have to outlive the submitter dialog
     and the job attachments upload. The template is copied as it is, unless the workflow has
-    task lists to add to it, or the artist changed its host requirements or description.
+    task lists, an edit callback is supplied, or the artist changed its host requirements or description.
     """
     suffix = ".json" if template.suffix.lower() == ".json" else ".yaml"
     text = None
-    if sources or requirements is not None or description:
+    if sources or edit is not None or requirements is not None or description:
         job_template = read_job_template(template, sources)
+        if edit is not None:
+            job_template = edit(job_template)
         if description:
             job_template["description"] = description
         if requirements is not None:

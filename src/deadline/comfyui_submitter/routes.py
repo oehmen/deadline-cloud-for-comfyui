@@ -53,7 +53,6 @@ from .submit import (
     PICKER_KINDS,
     SubmitError,
     TaskLists,
-    _dump_template,
     _workflow_nodes,
     check_cli_version,
     check_item_range,
@@ -719,51 +718,32 @@ def _find_hf_downloads(
             prepared.warnings.append(f"Attaching {key}: {reason}.")
     # The same check as when the bundle is written, so the plan doesn't promise a download that
     # the bundle would turn back into an upload.
-    if entries and not hf_models.apply_download_list(copy.deepcopy(template_document), entries):
+    if (
+        head is not None
+        and entries
+        and not hf_models.apply_download_list(copy.deepcopy(template_document), entries)
+    ):
         return []
     return entries
 
 
-def _plan_hf_downloads(
-    prepared: _Prepared,
-    body: dict[str, Any],
-    template: Path,
-    bundle_dir: Path,
-    config: dict[str, Any],
-) -> None:
-    """
-    Moves the local models that match their Hugging Face file out of the attachments and into the
-    job's download list. Any failure leaves the models attached, so the job still has them.
-    """
+def _edit_hf_template(
+    document: dict[str, Any], prepared: _Prepared, body: dict[str, Any], config: dict[str, Any]
+) -> dict[str, Any]:
+    """Remove attachments only after embedding a valid worker download list."""
     try:
-        bundle_template = bundle_dir / (
-            "template.json" if template.suffix.lower() == ".json" else "template.yaml"
-        )
-        entries = _find_hf_downloads(prepared, body, read_job_template(bundle_template), config)
-        if not entries or not _embed_hf_downloads(bundle_template, entries):
-            return
-        for entry in entries:
-            key = model_id(entry["directory"], entry["name"])
-            prepared.local_models.pop(key, None)
-            prepared.model_directories.pop(key, None)
-            prepared.hf_names.add(entry["name"])
-        logger.info("%d models download from Hugging Face on the worker", len(entries))
+        entries = _find_hf_downloads(prepared, body, document, config)
+        if not entries or not hf_models.apply_download_list(document, entries):
+            return document
     except Exception:
         logger.exception("Couldn't plan the Hugging Face downloads, so the models are attached")
-
-
-def _embed_hf_downloads(template: Path, entries: list[dict[str, Any]]) -> bool:
-    """Writes the download list into the bundle's job template. False leaves the template as it was."""
-    document = read_job_template(template)
-    if not hf_models.apply_download_list(document, entries):
-        return False
-    text = (
-        json.dumps(document, indent=2)
-        if template.suffix.lower() == ".json"
-        else _dump_template(document)
-    )
-    write_private_text(template, text)
-    return True
+        return document
+    for entry in entries:
+        key = model_id(entry["directory"], entry["name"])
+        prepared.local_models.pop(key, None)
+        prepared.model_directories.pop(key, None)
+        prepared.hf_names.add(entry["name"])
+    return document
 
 
 def _stage_local_models(
@@ -1440,7 +1420,11 @@ async def _build_bundle(
         parameters[source.parameter], count = check_item_range(source, parameters[source.parameter])
         counts.append(count)
     check_task_count(counts)
-    bundle_dir, workflow_path = create_job_bundle(
+    # Respect removals even when a model became downloadable since the last preview.
+    _exclude_local_models(prepared, excluded_models, workflow)
+    match = prepared.local_models and hf_models.match_mode(config) != "off"
+    bundle_dir, workflow_path = await asyncio.to_thread(
+        create_job_bundle,
         template,
         prepared.workflow,
         _workflow_name(body),
@@ -1448,6 +1432,7 @@ async def _build_bundle(
         requirements=requirements,
         sources=sources,
         description=description,
+        edit=(lambda doc: _edit_hf_template(doc, prepared, body, config)) if match else None,
     )
     # Marked before the models are staged, so a bundle left by a crash while copying them is
     # still deleted.
@@ -1456,9 +1441,6 @@ async def _build_bundle(
             write_private_text(bundle_dir / SUBMISSION_MARKER, "")
         except OSError:
             logger.warning("Couldn't mark %s to delete after submitting", _log_value(bundle_dir))
-    # Respect removals even if a model changed from attached to downloadable since preview.
-    _exclude_local_models(prepared, excluded_models, workflow)
-    await asyncio.to_thread(_plan_hf_downloads, prepared, body, template, bundle_dir, config)
     for key in sorted(expected.intersection(prepared.local_models)):
         prepared.warnings.append(
             f"Attaching {key} because its planned Hugging Face download fell back to upload."
