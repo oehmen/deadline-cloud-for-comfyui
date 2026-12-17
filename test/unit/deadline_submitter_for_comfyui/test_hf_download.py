@@ -396,6 +396,18 @@ def test_a_later_revision_shares_verified_content(
     assert first != second and first.samefile(second) and len(calls) == 1
 
 
+def test_verified_blob_is_reused_without_hashing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[tuple[str, str | None]] = []
+    monkeypatch.setattr(worker, "open_stream", stream_of(DATA, calls))
+    model = entry()
+    first, _, _ = worker.fetch(model, tmp_path, None)
+    monkeypatch.setattr(worker.hashlib, "sha256", lambda: pytest.fail("rehashed verified blob"))
+    second, _, downloaded = worker.fetch(model, tmp_path, None)
+    assert second.samefile(first) and downloaded == 0 and len(calls) == 1
+
+
 def test_wrong_content_of_the_right_size_is_replaced(tmp_path, monkeypatch):
     calls: list[tuple[str, str | None]] = []
     monkeypatch.setattr(worker, "open_stream", stream_of(DATA, calls))
@@ -613,6 +625,25 @@ def test_a_whole_session_downloads_links_and_hands_the_paths_to_comfyui(
     assert [line for line in (first + second).splitlines() if line.startswith("openjd_")] == [
         f"openjd_env: COMFYUI_HF_MODEL_PATHS={paths}"
     ] * 2
+
+
+def test_main_checks_total_space_before_first_transfer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    listing = tmp_path / "list.json"
+    listing.write_text(json.dumps([entry(), entry(name="other.safetensors", sha256="0" * 64)]))
+    monkeypatch.setenv("COMFYUI_SESSION_DIR", str(tmp_path))
+    monkeypatch.setenv("COMFYUI_HF_CACHE_DIR", str(tmp_path / "hf"))
+    install_fake_boto3(monkeypatch, TOKEN)
+    # Either file fits by itself. Starting the first transfer would waste bandwidth.
+    monkeypatch.setattr(
+        worker.shutil, "disk_usage", lambda p: types.SimpleNamespace(free=worker.MARGIN + len(DATA))
+    )
+    calls: list[tuple[str, str | None]] = []
+    monkeypatch.setattr(worker, "open_stream", stream_of(DATA, calls))
+    assert worker.main(["x", str(listing)]) == 1
+    assert "openjd_fail: Not enough free space" in capsys.readouterr().out
+    assert not calls
 
 
 def test_an_empty_list_does_nothing(

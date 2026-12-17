@@ -21,7 +21,7 @@ Later jobs on the same fleet reuse the file.
 1. A workflow node names a model's download URL in its properties, for example
    `https://huggingface.co/Comfy-Org/Flux-1-Schnell/resolve/main/vae/ae.safetensors`. ComfyUI's
    template workflows do this.
-2. For each model that this machine has and whose node has such a URL, the submitter sends a
+2. With matching enabled, the submitter checks each local model with such a URL using a
    `HEAD` request to Hugging Face. It returns the file's size, its SHA-256 and the commit of the
    revision, without a download.
 3. When the local file matches (see [Matching setting](#matching-setting)), the submitter leaves
@@ -33,13 +33,16 @@ Later jobs on the same fleet reuse the file.
    `$DEADLINE_PERSISTENT_MOUNT/hf-models/.sha256/<digest>` and hard-links each revision to
    that file. A verification record tracks the inode, size and modification time. A missing
    or changed record triggers a new hash check. Files without a digest use size-only reuse
-   within a revision. Old revision-only caches may require a fresh download.
+   within a revision.
 5. It links each file as `<folder>/<name>` in the session and writes `hf_model_paths.yaml`, which
    the ComfyUI server environment passes to ComfyUI with `--extra-model-paths-config`, next to the
    `extra_model_paths.yaml` of the attached models. The workflow loads the models by the names it
    already uses.
 
-Everything else is attached as before: a model that doesn't have a Hugging Face URL, that differs
+The panel lists planned downloads separately. Remove a model from either list to skip both
+upload and download. Add it back if the worker needs it to run the workflow.
+
+Other selected models stay attached: a model that doesn't have a Hugging Face URL, that differs
 from the file on Hugging Face, that Hugging Face doesn't answer for, or whose URL is on another
 host. Civitai and other hosts aren't supported. A job template that doesn't have the
 `COMFYUI_HF_MODEL_PATHS` hook in its server environment, such as an old studio copy, keeps
@@ -52,7 +55,7 @@ nothing is reused.
 
 | Mode | The local file matches when |
 |---|---|
-| `off` | Default, including unknown modes. Every model is attached. |
+| `off` | Default, including unknown modes. Selected local models are attached. |
 | `size` | It has the size that Hugging Face reports. |
 | `sha256` | It has that size and the SHA-256 that Hugging Face reports. The submitter reads the whole file once, and keeps the result for the file's path, size and modification time. A file that Hugging Face holds outside LFS has no SHA-256, so it never matches. |
 
@@ -99,8 +102,14 @@ With Bash, set `AWS_REGION` to the farm region first. The CLI accepts a plain to
 )
 ```
 
-Don't paste the token into a command line you keep in your shell history. To change it later, use
-`aws secretsmanager put-secret-value` with the same `--secret-id`.
+To rotate the token, run the same Bash block with the final `aws` command replaced by
+the following lines, inside the parentheses so the cleanup trap still runs.
+
+```bash
+  aws secretsmanager put-secret-value --region "${AWS_REGION:?Set AWS_REGION}" \
+    --secret-id deadline-cloud/comfyui/huggingface \
+    --secret-string "file://$file"
+```
 
 The secret holds JSON with the key `HF_TOKEN`. A plain string also works. Create the token at
 <https://huggingface.co/settings/tokens>: a fine-grained token with read access to the repos that the
@@ -120,7 +129,7 @@ the worker secret. Checks start anonymously. Only this setting allows a retry wi
 workstation token. Panel checks use a three-second timeout and cache failures for 30 seconds.
 Submission makes a fresh check. Workstation access does not guarantee worker access.
 
-The worker takes the token from the secret above. The `HEAD` request that the submitter sends from
+The worker takes the token from the secret above. With gated retries enabled, the request from
 your workstation needs a token too for a gated or private repo, because Hugging Face doesn't report
 the size of a file you can't read. The submitter reads it on the workstation, from the environment
 variable `HF_TOKEN` or `HUGGING_FACE_HUB_TOKEN`, or from the file that `hf auth login` writes

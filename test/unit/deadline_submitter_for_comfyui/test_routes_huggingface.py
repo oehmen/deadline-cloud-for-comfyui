@@ -8,6 +8,7 @@ routes do, with ComfyUI's `server` and `folder_paths` replaced by stand-ins.
 
 import asyncio
 import json
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -17,7 +18,7 @@ import yaml
 from deadline.comfyui_submitter import hf_models, submit
 from deadline.comfyui_submitter.hf_models import HFRef, HFRemote
 
-from .test_routes import comfy
+from .test_routes import _list_workflow, comfy
 
 COMMIT = "d31e04067066d92c55ece2b01748dcc337725d7a"
 SHA = "ead426278b49030e9da5df862994f25ce94ab2ee4df38b556ddddb3db093bf72"
@@ -382,3 +383,34 @@ def test_the_plan_does_not_write_a_bundle_or_change_the_models(comfy, monkeypatc
     plan(comfy, monkeypatch, Head(GOOD))
     assert not (comfy.tmp_path / "user" / "deadline_submissions").exists()
     assert all(path.exists() for path in models.values())
+
+
+@pytest.mark.parametrize("mode", ["off", "size"])
+def test_task_edit_precedes_matching_and_only_matching_leaves_the_loop(
+    comfy, models, monkeypatch, mode
+):
+    workflow = _list_workflow()
+    workflow["4"]["inputs"]["ckpt_name"] = "sd15.safetensors"
+    body = {"workflow": workflow, "ui_workflow": UI_WORKFLOW}
+    loop_thread = threading.get_ident()
+    original = comfy.routes.create_job_bundle
+    hf_edit = comfy.routes._edit_hf_template
+
+    def create(*args, **kwargs):
+        assert (threading.get_ident() == loop_thread) == (mode == "off")
+        return original(*args, **kwargs)
+
+    def check_tasks(document, *args):
+        assert "parameterSpace" in document["steps"][0]
+        return hf_edit(document, *args)
+
+    monkeypatch.setattr(comfy.routes, "create_job_bundle", create)
+    monkeypatch.setattr(comfy.routes, "_edit_hf_template", check_tasks)
+    monkeypatch.setattr(hf_models, "head_remote", Head(GOOD))
+    bundle = asyncio.run(
+        comfy.routes._build_bundle(
+            body, workflow, submit.JOB_TEMPLATE, {"huggingface_match": mode}, submission=False
+        )
+    )
+    assert "parameterSpace" in read_template(bundle)["steps"][0]
+    assert bool(downloads(bundle)) == (mode == "size")
