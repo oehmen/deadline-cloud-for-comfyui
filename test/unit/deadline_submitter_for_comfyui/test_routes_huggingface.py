@@ -100,7 +100,7 @@ class Head:
         return self.answers.get(ref.path)
 
 
-GOOD = {
+GOOD: dict[str, HFRemote | None] = {
     "sd15.safetensors": HFRemote(100, SHA, COMMIT),
     "vae.safetensors": HFRemote(40, "b" * 64, "a" * 40),
 }

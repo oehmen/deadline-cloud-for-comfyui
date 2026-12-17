@@ -397,7 +397,7 @@ def test_a_later_revision_shares_verified_content(
 
 
 def test_wrong_content_of_the_right_size_is_replaced(tmp_path, monkeypatch):
-    calls = []
+    calls: list[tuple[str, str | None]] = []
     monkeypatch.setattr(worker, "open_stream", stream_of(DATA, calls))
     path, _, _ = worker.fetch(entry(), tmp_path, None)
     path.write_bytes(b"x" * len(DATA))
@@ -416,7 +416,7 @@ def test_budget_counts_missing_digests_once(tmp_path, monkeypatch):
 
 
 def test_no_digest_keeps_revisions_separate(tmp_path, monkeypatch):
-    calls = []
+    calls: list[tuple[str, str | None]] = []
     monkeypatch.setattr(worker, "open_stream", stream_of(DATA, calls))
     worker.fetch(entry(sha256=""), tmp_path, None)
     worker.fetch(entry(sha256="", revision="a" * 40), tmp_path, None)
