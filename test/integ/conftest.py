@@ -57,6 +57,8 @@ FARM_ID = "farm-0123456789abcdef0123456789abcdef"
 QUEUE_ID = "queue-0123456789abcdef0123456789abcdef"
 # The region the library lists the fake farm in, which the panel sends with the farm.
 FARM_REGION = "us-west-2"
+# The folder in ComfyUI's base directory that the fake status names as where bundles are saved.
+BUNDLES_DIRECTORY_NAME = "bundles"
 # The fake queue's environment parameters, as the library lists a Conda queue environment's.
 QUEUE_PARAMETERS = [
     {
@@ -245,12 +247,16 @@ def _fake_tools(directory: Path, submitted: Path) -> dict[str, str]:
     environment variables that point the server at them. The fakes are POSIX shell scripts, so
     the tests skip on Windows.
     """
+    # Where Save bundle as starts, which the real bridge reads from the Deadline Cloud config.
+    bundles = directory / BUNDLES_DIRECTORY_NAME
+    bundles.mkdir(exist_ok=True)
     responses = {
         "status": {
             "authenticationStatus": "AUTHENTICATED",
             "profile": "default",
             "farmId": FARM_ID,
             "queueId": QUEUE_ID,
+            "jobBundleDefaultDirectory": str(bundles),
         },
         "farms": {
             "farms": [{"farmId": FARM_ID, "displayName": "Test Farm", "region": FARM_REGION}]
