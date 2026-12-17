@@ -23,7 +23,7 @@ It's a JSON object with these keys, all optional:
 |---|---|
 | `deadline_cli` | The Deadline Cloud CLI executable to run, when the extension uses the CLI. A relative path is relative to the config file's folder. |
 | `conda_channels` | The **Conda Channels** to use for every job instead of the queue's. See [Conda channels](#conda-channels). |
-| `huggingface_match` | `off`, `size` (the default) or `sha256`. See [Models from Hugging Face](huggingface-models.md#matching-setting). |
+| `huggingface_match` | `off` (the default), `size` or `sha256`. See [Models from Hugging Face](huggingface-models.md#matching-setting). |
 
 For example:
 
@@ -43,7 +43,8 @@ These override the config file. Set them in the environment that starts ComfyUI.
 | `COMFYUI_DEADLINE_CLI` | `deadline_cli` in the config file, then `deadline` on the `PATH` | The Deadline Cloud CLI executable, when the extension uses the CLI. |
 | `COMFYUI_DEADLINE_PYTHON` | The CLI's own Python | The Python that runs the Deadline Cloud library, when the extension uses the CLI. It needs the `deadline` package. |
 | `COMFYUI_DEADLINE_CONDA_CHANNELS` | `conda_channels` in the config file | The **Conda Channels** to use for every job. |
-| `COMFYUI_DEADLINE_HF_MATCH` | `huggingface_match` in the config file, then `size` | How a local model is compared with its file on Hugging Face to skip its upload: `off`, `size` or `sha256`. See [Models from Hugging Face](huggingface-models.md#matching-setting). |
+| `COMFYUI_DEADLINE_HF_GATED` | unset | Set to `1` to retry failed anonymous model checks with workstation credentials. Configure the worker secret first. |
+| `COMFYUI_DEADLINE_HF_MATCH` | `huggingface_match` in the config file, then `off` | How a local model is compared with its file on Hugging Face to skip its upload: `off`, `size` or `sha256`. See [Models from Hugging Face](huggingface-models.md#matching-setting). |
 | `COMFYUI_DEADLINE_CONFIG` | `deadline_cloud_submitter.json` in the extension's folder | Another config file to read. |
 | `COMFYUI_DEADLINE_JOB_TEMPLATE` | The extension's job template | A job template file, YAML or JSON, to submit instead. See [Custom job templates](#custom-job-templates). |
 

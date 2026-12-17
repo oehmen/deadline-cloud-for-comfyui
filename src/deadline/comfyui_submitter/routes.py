@@ -13,6 +13,7 @@ import copy
 import ipaddress
 import json
 import logging
+import os
 import platform
 import re
 import secrets
@@ -710,7 +711,7 @@ def _find_hf_downloads(
         prepared.model_directories,
         urls,
         mode,
-        token=hf_models.hf_token(),
+        token=hf_models.hf_token() if os.environ.get(hf_models.GATED_ENV_VAR) == "1" else None,
         cache=cache,
         head=head,
     )

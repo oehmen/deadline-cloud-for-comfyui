@@ -3,7 +3,7 @@
 > **ODS fork only.** Upstream (`aws-deadline`) doesn't accept code that downloads models. See
 > [AGENTS.md](../AGENTS.md) for why this fork has it.
 
-A model that is public on Hugging Face doesn't have to travel from your workstation. The submitter
+With matching enabled, a model that is public on Hugging Face doesn't have to travel from your workstation. The submitter
 skips its upload, and the worker downloads it from Hugging Face to the fleet's persistent volume.
 Later jobs on the same fleet reuse the file.
 
@@ -50,8 +50,8 @@ nothing is reused.
 
 | Mode | The local file matches when |
 |---|---|
-| `off` | Never. Every model is attached. |
-| `size` | It has the size that Hugging Face reports. This is the default. |
+| `off` | Default, including unknown modes. Every model is attached. |
+| `size` | It has the size that Hugging Face reports. |
 | `sha256` | It has that size and the SHA-256 that Hugging Face reports. The submitter reads the whole file once, and keeps the result for the file's path, size and modification time. A file that Hugging Face holds outside LFS has no SHA-256, so it never matches. |
 
 Set it with the environment variable `COMFYUI_DEADLINE_HF_MATCH`, or `huggingface_match` in
@@ -112,6 +112,11 @@ Without the secret, or when the queue role can't read it, the worker downloads w
 works for public repos, and the job log says `Models download without a token`.
 
 ## Where the token comes from for gated repos
+
+Enable matching and set `COMFYUI_DEADLINE_HF_GATED=1` only after the queue role can read
+the worker secret. Checks start anonymously. Only this setting allows a retry with the
+workstation token. Panel checks use a three-second timeout and cache failures for 30 seconds.
+Submission makes a fresh check. Workstation access does not guarantee worker access.
 
 The worker takes the token from the secret above. The `HEAD` request that the submitter sends from
 your workstation needs a token too for a gated or private repo, because Hugging Face doesn't report

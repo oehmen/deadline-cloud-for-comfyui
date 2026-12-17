@@ -69,6 +69,7 @@ UI_WORKFLOW = {
 @pytest.fixture(autouse=True)
 def no_match_override(monkeypatch) -> None:
     monkeypatch.delenv(hf_models.MATCH_ENV_VAR, raising=False)
+    monkeypatch.delenv(hf_models.GATED_ENV_VAR, raising=False)
 
 
 @pytest.fixture
@@ -119,7 +120,11 @@ def build(
     request = {"workflow": WORKFLOW, "ui_workflow": UI_WORKFLOW, "name": "hf", **body}
     return asyncio.run(
         comfy.routes._build_bundle(
-            request, WORKFLOW, template or submit.JOB_TEMPLATE, config or {}, submission=False
+            request,
+            WORKFLOW,
+            template or submit.JOB_TEMPLATE,
+            ({"huggingface_match": "size"} if config is None else config),
+            submission=False,
         )
     )
 
@@ -202,7 +207,7 @@ def test_models_are_attached_when_huggingface_does_not_answer(comfy, monkeypatch
     assert sorted(attached(bundle)) == sorted(str(p) for p in models.values())
 
 
-@pytest.mark.parametrize("how", ["config", "environment"])
+@pytest.mark.parametrize("how", ["config", "environment", "default"])
 def test_mode_off_attaches_everything_without_asking(comfy, monkeypatch, models, how) -> None:
     head = Head(GOOD)
     config = {"huggingface_match": "off"} if how == "config" else {}
@@ -250,10 +255,25 @@ def test_a_removed_attached_model_is_still_left_out(comfy, monkeypatch, models) 
 def test_the_workstations_token_asks_huggingface_but_never_reaches_the_bundle(
     comfy, monkeypatch, models
 ) -> None:
-    head = Head(GOOD)
     token = "hf_workstationTokenValue1234567890"
+
+    class GatedHead(Head):
+        def __call__(self, ref: HFRef, token: str | None = None, **kwargs: Any) -> HFRemote | None:
+            response = super().__call__(ref, token)
+            return None if ref.path == "vae.safetensors" and not token else response
+
+    head = GatedHead(GOOD)
+    result = plan(comfy, monkeypatch, head, token=token)
+    assert [m["name"] for m in result["downloadedModels"]] == ["sd15.safetensors"]
+    assert all(tok is None for _, tok in head.calls)
+    head.calls.clear()
+    monkeypatch.setenv(hf_models.GATED_ENV_VAR, "1")
     bundle = build(comfy, monkeypatch, head, token=token)
-    assert {tok for _, tok in head.calls} == {token}
+    assert head.calls == [
+        ("sd15.safetensors", None),
+        ("vae.safetensors", None),
+        ("vae.safetensors", token),
+    ]
     assert downloads(bundle)
     for path in bundle.bundle_dir.rglob("*"):
         if path.is_file():
@@ -270,7 +290,11 @@ def plan(
     monkeypatch.setattr(hf_models, "head_remote", head)
     monkeypatch.setattr(hf_models, "hf_token", lambda: token)
     hf_models.clear_head_cache()
-    monkeypatch.setattr(comfy.routes, "load_config", lambda: config or {})
+    monkeypatch.setattr(
+        comfy.routes,
+        "load_config",
+        lambda: ({"huggingface_match": "size"} if config is None else config),
+    )
     body = {"workflow": WORKFLOW, "ui_workflow": UI_WORKFLOW, "name": "hf"}
     return comfy.routes._plan(body, WORKFLOW, submit.JOB_TEMPLATE)
 

@@ -358,10 +358,10 @@ def test_a_broken_hash_cache_file_is_ignored(local: Path, tmp_path: Path) -> Non
 # --- the matching mode setting ----------------------------------------------------------------
 
 
-def test_the_default_mode_is_size(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_the_default_mode_is_off(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv(hf_models.MATCH_ENV_VAR, raising=False)
-    assert hf_models.match_mode() == "size"
-    assert hf_models.match_mode({}) == "size"
+    assert hf_models.match_mode() == "off"
+    assert hf_models.match_mode({}) == "off"
 
 
 def test_the_environment_variable_beats_the_config_file(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -373,7 +373,7 @@ def test_the_environment_variable_beats_the_config_file(monkeypatch: pytest.Monk
 
 def test_an_unknown_mode_falls_back_to_the_default(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv(hf_models.MATCH_ENV_VAR, "crc32")
-    assert hf_models.match_mode() == "size"
+    assert hf_models.match_mode() == "off"
 
 
 # --- the download list ------------------------------------------------------------------------
@@ -689,17 +689,22 @@ def test_a_good_head_answer_is_kept_for_a_few_minutes(monkeypatch: pytest.Monkey
     hf_models.clear_head_cache()
 
 
-def test_a_missing_answer_is_asked_again(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_a_missing_answer_is_cached_briefly(monkeypatch: pytest.MonkeyPatch) -> None:
     hf_models.clear_head_cache()
     calls: list[str] = []
 
     def head(ref: HFRef, token: str | None = None, **kwargs: Any) -> HFRemote | None:
+        assert kwargs["timeout"] == 3.0
         calls.append("x")
         return None
 
     monkeypatch.setattr(hf_models, "head_remote", head)
     ref = HFRef("a/b", "main", "f.sft")
     assert hf_models.cached_head(ref) is None and hf_models.cached_head(ref) is None
+    assert len(calls) == 1
+    now = hf_models.time.monotonic()
+    monkeypatch.setattr(hf_models.time, "monotonic", lambda: now + 31)
+    assert hf_models.cached_head(ref) is None
     assert len(calls) == 2
 
 

@@ -10,8 +10,8 @@ job pins that commit, so a later change to ``main`` doesn't change the job's mod
 
 The matching mode decides how a local file is compared with the file on Hugging Face:
 
-- ``off``: every model is attached, as before.
-- ``size``: the sizes are equal. This is the default.
+- ``off``: every model is attached, as before. This is the default.
+- ``size``: the sizes are equal.
 - ``sha256``: the sizes and SHA-256 are equal. This reads the whole local file, once: the result is
   cached by path, size and modification time.
 
@@ -41,7 +41,8 @@ HF_HOST = "huggingface.co"
 MATCH_ENV_VAR = "COMFYUI_DEADLINE_HF_MATCH"
 MATCH_CONFIG_KEY = "huggingface_match"
 MATCH_MODES = ("off", "size", "sha256")
-DEFAULT_MATCH_MODE = "size"
+DEFAULT_MATCH_MODE = "off"
+GATED_ENV_VAR = "COMFYUI_DEADLINE_HF_GATED"
 
 # The job environment that downloads the models, and its embedded file that holds the list.
 ENVIRONMENT_NAME = "HuggingFaceModels"
@@ -230,22 +231,21 @@ def _remote_from_headers(headers: Any) -> HFRemote | None:
 
 
 # The panel asks for its plan each time the workflow or a setting changes. Each model would cost a
-# HEAD request every time, so a good answer is kept for a few minutes. An answer of None is not
-# kept, so a model that Hugging Face couldn't be asked about is asked again.
+# HEAD request every time. Briefly cache failures too, but submit with a fresh check.
 _HEAD_TTL_SECONDS = 300.0
-_head_answers: dict[tuple[str, str, str, bool], tuple[float, HFRemote]] = {}
+_FAILURE_TTL_SECONDS = 30.0
+_head_answers: dict[tuple[HFRef, bool], tuple[float, HFRemote | None]] = {}
 
 
 def cached_head(ref: HFRef, token: str | None = None) -> HFRemote | None:
-    """head_remote, with a good answer kept for a few minutes. Never keeps the token itself."""
-    key = (ref.repo, ref.revision, ref.path, bool(token))
-    now = time.monotonic()
+    """Limit the wait for panel previews without storing credentials."""
+    key = (ref, bool(token))
     kept = _head_answers.get(key)
-    if kept is not None and now - kept[0] < _HEAD_TTL_SECONDS:
+    if kept is not None and time.monotonic() < kept[0]:
         return kept[1]
-    answer = head_remote(ref, token)
-    if answer is not None:
-        _head_answers[key] = (now, answer)
+    answer = head_remote(ref, token, timeout=3.0)
+    ttl = _HEAD_TTL_SECONDS if answer is not None else _FAILURE_TTL_SECONDS
+    _head_answers[key] = (time.monotonic() + ttl, answer)
     return answer
 
 
@@ -381,7 +381,9 @@ def plan_downloads(
         if not valid_target(directory, name):
             skipped[key] = "its folder or name can't be set up on the worker"
             continue
-        remote = probe(ref, token)
+        remote = probe(ref, None)
+        if remote is None and token:
+            remote = probe(ref, token)
         if remote is None:
             skipped[key] = "Hugging Face doesn't report its size, for example a gated repo"
         elif not matches(local, remote, mode, cache):
