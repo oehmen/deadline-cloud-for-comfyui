@@ -44,6 +44,8 @@ class FakeEvents:
 class FakeApi:
     def __init__(self):
         self.calls = []
+        # The farm and region in the config of each call to a farm.
+        self.farm_configs = []
         self.client = types.SimpleNamespace(meta=types.SimpleNamespace(events=FakeEvents()))
         # What the library does after CreateJob returns, such as waiting for the job.
         self.after_create_job = None
@@ -61,17 +63,31 @@ class FakeApi:
         on_pending_authorization(credentials_source=Source.DEADLINE_CLOUD_MONITOR_LOGIN)
         return "Logged in."
 
+    def _farm_config(self, name, config):
+        self.farm_configs.append(
+            (name, config.get("defaults.farm_id"), config.get("defaults.farm_region"))
+        )
+
     def list_farms(self, config):
-        return {"farms": [{"farmId": "farm-1", "displayName": "Render"}, {"farmId": "farm-2"}]}
+        return {
+            "farms": [
+                {"farmId": "farm-1", "displayName": "Render", "region": "eu-west-1"},
+                # A farm the library didn't name a region for, as with an endpoint override.
+                {"farmId": "farm-2", "region": None},
+            ]
+        }
 
     def list_queues(self, config, farmId):
         self.calls.append(("list_queues", farmId))
+        self._farm_config("list_queues", config)
         return {"queues": [{"queueId": "queue-1", "displayName": "GPU"}]}
 
     def get_queue_parameter_definitions(self, farmId, queueId, config):
+        self._farm_config("get_queue_parameter_definitions", config)
         return [{"name": "CondaChannels", "type": "STRING", "default": "deadline-cloud"}]
 
     def list_storage_profiles_for_queue(self, config, farmId, queueId):
+        self._farm_config("list_storage_profiles_for_queue", config)
         return {"storageProfiles": [{"storageProfileId": "sp-1", "displayName": "Mac"}]}
 
     def create_job_from_job_bundle(self, job_bundle_dir, **kwargs):
@@ -164,12 +180,31 @@ def test_login_reports_that_its_waiting(deadline_api, monkeypatch, capsys):
 def test_farms_and_queues(deadline_api, monkeypatch, capsys):
     _, events = run(monkeypatch, capsys, "farms")
     assert events[-1]["data"]["farms"] == [
-        {"farmId": "farm-1", "displayName": "Render"},
+        {"farmId": "farm-1", "displayName": "Render", "region": "eu-west-1"},
         {"farmId": "farm-2", "displayName": "farm-2"},
     ]
     _, events = run(monkeypatch, capsys, "queues", {"farmId": "farm-2"})
     assert events[-1]["data"]["queues"] == [{"queueId": "queue-1", "displayName": "GPU"}]
     assert deadline_api.api.calls == [("list_queues", "farm-2")]
+    # Without a region, the farm's own config has the one the library calls it in.
+    assert deadline_api.api.farm_configs == [("list_queues", "farm-2", None)]
+
+
+def test_queues_and_queue_call_the_farm_in_its_region(deadline_api, monkeypatch, capsys):
+    """
+    The library lists farms in every region, but calls a farm in the region the config has for
+    it, or the profile's.
+    """
+    request = {"farmId": "farm-2", "queueId": "queue-1", "region": "eu-west-1"}
+    run(monkeypatch, capsys, "queues", request)
+    run(monkeypatch, capsys, "queue", request)
+    assert deadline_api.api.farm_configs == [
+        ("list_queues", "farm-2", "eu-west-1"),
+        ("get_queue_parameter_definitions", "farm-2", "eu-west-1"),
+        ("list_storage_profiles_for_queue", "farm-2", "eu-west-1"),
+    ]
+    # Only for the call. Choosing the farm saves it.
+    assert deadline_api.config_file.written is None
 
 
 def test_queue(deadline_api, monkeypatch, capsys):
@@ -233,13 +268,47 @@ FARM_ID, QUEUE_ID, PROFILE_ID = "farm-" + "a" * 32, "queue-" + "b" * 32, "sp-" +
 
 
 def test_set_defaults_saves_the_farm_queue_and_storage_profile(deadline_api, monkeypatch, capsys):
-    request = {"farmId": FARM_ID, "queueId": QUEUE_ID, "storageProfileId": PROFILE_ID}
+    request = {
+        "farmId": FARM_ID,
+        "region": "eu-west-1",
+        "queueId": QUEUE_ID,
+        "storageProfileId": PROFILE_ID,
+    }
     code, _ = run(monkeypatch, capsys, "set-defaults", request)
     assert code == 0
     written = deadline_api.config_file.written
     assert written["defaults.farm_id"] == FARM_ID
+    assert written["defaults.farm_region"] == "eu-west-1"
     assert written["defaults.queue_id"] == QUEUE_ID
     assert written["settings.storage_profile_id"] == PROFILE_ID
+
+
+def test_set_defaults_saves_the_region_for_its_farm(monkeypatch, capsys):
+    """In the library's own config, where each farm has its own region."""
+    from configparser import ConfigParser
+
+    from deadline.client.config import config_file
+
+    written: list[ConfigParser] = []
+    monkeypatch.setattr(config_file, "read_config", ConfigParser)
+    monkeypatch.setattr(config_file, "write_config", written.append)
+    request = {"farmId": FARM_ID, "region": "eu-west-1", "queueId": QUEUE_ID}
+    code, _ = run(monkeypatch, capsys, "set-defaults", request)
+    assert code == 0
+    [config] = written
+    assert config_file.get_setting("defaults.farm_id", config=config) == FARM_ID
+    assert config_file.get_setting("defaults.farm_region", config=config) == "eu-west-1"
+    assert config_file.get_setting("defaults.queue_id", config=config) == QUEUE_ID
+    config_file.set_setting("defaults.farm_id", "farm-" + "d" * 32, config=config)
+    assert config_file.get_setting("defaults.farm_region", config=config) == ""
+
+
+def test_set_defaults_keeps_the_farms_saved_region_without_one(deadline_api, monkeypatch, capsys):
+    """As the library's own dialog does, for a farm it didn't list in a region."""
+    deadline_api.config_file.settings["defaults.farm_region"] = "eu-west-1"
+    code, _ = run(monkeypatch, capsys, "set-defaults", {"farmId": FARM_ID, "queueId": QUEUE_ID})
+    assert code == 0
+    assert deadline_api.config_file.written["defaults.farm_region"] == "eu-west-1"
 
 
 def test_set_defaults_clears_a_default_set_to_an_empty_string(deadline_api, monkeypatch, capsys):
@@ -257,9 +326,13 @@ def test_set_defaults_clears_a_default_set_to_an_empty_string(deadline_api, monk
         {"farmId": FARM_ID, "queueId": QUEUE_ID, "storageProfileId": "sp-1"},
         {"farmId": QUEUE_ID},
         {"farmId": 7},
+        {"farmId": FARM_ID, "region": "eu-west-1\nfarm_id = farm-1"},
+        {"farmId": FARM_ID, "region": "eu-west-1]\n[other"},
+        {"farmId": FARM_ID, "region": ""},
+        {"farmId": FARM_ID, "region": 7},
     ],
 )
-def test_set_defaults_saves_nothing_when_an_id_is_malformed(
+def test_set_defaults_saves_nothing_when_an_id_or_the_region_is_malformed(
     deadline_api, monkeypatch, capsys, request_ids
 ):
     code, events = run(monkeypatch, capsys, "set-defaults", request_ids)
@@ -271,6 +344,7 @@ def test_set_defaults_saves_nothing_when_an_id_is_malformed(
 SUBMISSION = {
     "bundleDir": "/bundles/fox",
     "farmId": "farm-2",
+    "region": "eu-west-1",
     "queueId": "queue-2",
     "storageProfileId": "sp-1",
     "parameters": {"OutputDir": "/out", "SeedItems": "1-4"},
@@ -328,6 +402,8 @@ def test_submit_streams_progress_and_asks_to_confirm(deadline_api, monkeypatch, 
     assert kwargs["submitter_name"] == "ComfyUI"
     config = kwargs["config"]
     assert (config["defaults.farm_id"], config["defaults.queue_id"]) == ("farm-2", "queue-2")
+    # The library creates the job, and uploads with the queue's role, in the farm's region.
+    assert config["defaults.farm_region"] == "eu-west-1"
     assert config["settings.storage_profile_id"] == "sp-1"
     # The farm and queue are for this job only, not saved as the defaults.
     assert deadline_api.config_file.written is None

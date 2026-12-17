@@ -17,8 +17,21 @@ from pathlib import Path
 from typing import Any
 
 import yaml
-from conftest import MOCK_MODEL_BYTES, MOCK_MODEL_NAME, QUEUE_PARAMETERS, TEST_NODE_PACK, ComfyUI
-from openjd.model import create_job, decode_job_template, preprocess_job_parameters
+from conftest import (
+    EXTENSION_DIR_NAME,
+    MOCK_MODEL_BYTES,
+    MOCK_MODEL_NAME,
+    QUEUE_PARAMETERS,
+    TEST_NODE_PACK,
+    ComfyUI,
+)
+from openjd.model import (
+    StepParameterSpaceIterator,
+    create_job,
+    decode_job_template,
+    preprocess_job_parameters,
+)
+from openjd.model.v2023_09 import Job
 
 from deadline.client.job_bundle.parameters import (
     apply_job_parameters,
@@ -108,12 +121,48 @@ def check_template(
     return template
 
 
+def create_openjd_job(submission: Submission, template: dict[str, Any]) -> Job:
+    """
+    Creates the job from the template, with the fake queue's environment parameters, and the
+    submitted parameter values with openjd-model, as Deadline Cloud does, so that a value of the
+    wrong type, out of range, missing or in neither fails here as it would fail CreateJob.
+    """
+    definitions = [*template["parameterDefinitions"], *QUEUE_PARAMETERS]
+    job_template = decode_job_template(
+        template={**template, "parameterDefinitions": definitions}, supported_extensions=["EXPR"]
+    )
+    job_values = preprocess_job_parameters(
+        job_template=job_template,
+        job_parameter_values=submission.parameters,
+        job_template_dir=submission.bundle,
+        current_working_dir=submission.bundle,
+    )
+    return create_job(job_template=job_template, job_parameter_values=job_values)
+
+
+def task_parameters(submission: Submission, template: dict[str, Any]) -> list[dict[str, str]]:
+    """
+    The RunWorkflow step's tasks, in the order OpenJD makes them, each as its task parameters'
+    values as Deadline Cloud monitor shows them, such as {"seed": "1", "cfg": "5.0"}. A step
+    without task parameters has one task, with none.
+    """
+    job = create_openjd_job(submission, template)
+    [step] = [step for step in job.steps if step.name == "RunWorkflow"]
+    if step.parameterSpace is None:
+        return [{}]
+    return [
+        {name: str(value.value) for name, value in task.items()}
+        for task in StepParameterSpaceIterator(space=step.parameterSpace)
+    ]
+
+
 def check_parameters(
     submission: Submission, template: dict[str, Any], expected: dict[str, str]
 ) -> None:
     """
     Runs the Deadline library's bundle validation before applying submitted values, then checks
-    the resolved model roots and OpenJD job creation with the fake queue's parameters.
+    the resolved model roots and OpenJD job creation with the fake queue's parameters, then the
+    expected parameter values.
     """
     values = submission.parameters
     # Match the SDK's order: hidden parameters must pass bundle validation before overrides.
@@ -130,17 +179,7 @@ def check_parameters(
     for parameter in parameters:
         if parameter["name"].startswith("ComfyModelRoot"):
             assert parameter["value"] == values[parameter["name"]]
-    definitions = [*template["parameterDefinitions"], *QUEUE_PARAMETERS]
-    job_template = decode_job_template(
-        template={**template, "parameterDefinitions": definitions}, supported_extensions=["EXPR"]
-    )
-    job_values = preprocess_job_parameters(
-        job_template=job_template,
-        job_parameter_values=values,
-        job_template_dir=submission.bundle,
-        current_working_dir=submission.bundle,
-    )
-    create_job(job_template=job_template, job_parameter_values=job_values)
+    create_openjd_job(submission, template)
     # The queue environment installs the comfy conda package, which provides ComfyUI and
     # comfy-cli on the worker, from CondaPackages, and from the channels in CondaChannels: the
     # queue's, with deadline-cloud-v2 before deadline-cloud, as the other submitters send them.
@@ -169,24 +208,42 @@ def check_workflow(submission: Submission) -> None:
     assert workflow["3"]["inputs"]["filename_prefix"] == "DeadlineMock"
 
 
-def check_asset_references(submission: Submission) -> None:
+def check_asset_references(
+    submission: Submission, inputs: list[Path] | None = None, test_pack: bool = True
+) -> None:
     """
-    Check the original mock checkpoint, staged custom-node source, and exact attachment list.
+    Check the original mock checkpoint, staged custom-node source, and exact attachment list,
+    with inputs, the files of ComfyUI's input directory that the workflow loads, attached too.
+    Only the test node pack is attached: never this extension, whose nodes workers don't need. A
+    workflow of core nodes alone (test_pack False) attaches no model or node pack.
     """
     path = submission.bundle / "asset_references.yaml"
     references = yaml.safe_load(path.read_text(encoding="utf-8"))
-    model = Path(submission.parameters["ComfyModelRoot0"]) / MOCK_MODEL_NAME
-    pack = Path(submission.parameters["CustomNodesDirectory"]) / TEST_NODE_PACK.name
-    assert submission.local(str(model)).read_bytes() == MOCK_MODEL_BYTES
+    filenames = sorted(str(path) for path in inputs or [])
+    directories = []
+    if test_pack:
+        model = Path(submission.parameters["ComfyModelRoot0"]) / MOCK_MODEL_NAME
+        pack = Path(submission.parameters["CustomNodesDirectory"]) / TEST_NODE_PACK.name
+        assert submission.local(str(model)).read_bytes() == MOCK_MODEL_BYTES
+        assert (
+            submission.local(str(pack / "__init__.py")).read_bytes()
+            == (TEST_NODE_PACK / "__init__.py").read_bytes()
+        )
+        attached_nodes = submission.local(submission.parameters["CustomNodesDirectory"])
+        assert sorted(child.name for child in attached_nodes.iterdir()) == [TEST_NODE_PACK.name]
+        filenames = sorted([str(model), *filenames])
+        directories = [str(pack)]
+    else:
+        assert "ComfyModelRoot0" not in submission.parameters
+        assert "CustomNodesDirectory" not in submission.parameters
+    # Models are attached at their original paths, never staged into the bundle.
     assert not (submission.bundle / "local_models").exists()
     assert not submission.parameters.get("ModelDirectory")
-    assert (
-        submission.local(str(pack / "__init__.py")).read_bytes()
-        == (TEST_NODE_PACK / "__init__.py").read_bytes()
-    )
+    # This extension is never attached.
+    assert not (submission.bundle / "local_nodes" / EXTENSION_DIR_NAME).exists()
     assert references == {
         "assetReferences": {
-            "inputs": {"filenames": [str(model)], "directories": [str(pack)]},
+            "inputs": {"filenames": filenames, "directories": directories},
             "outputs": {"directories": []},
             "referencedPaths": [],
         }
@@ -205,6 +262,18 @@ def check_bundle(
     are the ones the test changed.
     """
     template = check_template(submission, description, host_requirements)
+    check_parameters(
+        submission, template, {**expected_parameters(submission, comfy), **(parameters or {})}
+    )
+    check_workflow(submission)
+    check_asset_references(submission)
+
+
+def expected_parameters(
+    submission: Submission, comfy: ComfyUI, test_pack: bool = True
+) -> dict[str, str]:
+    """The parameter values every submission from the test server has. A workflow of core nodes
+    alone (test_pack False) attaches no model or node pack."""
     # Use the running server's version, independently of the submitter's version-spec helper.
     with urllib.request.urlopen(f"{comfy.url}/system_stats", timeout=10) as response:
         version = json.load(response)["system"]["comfyui_version"]
@@ -221,10 +290,10 @@ def check_bundle(
         "CondaPackages": conda_packages,
         "InputDir": str(base_directory / "input"),
         "OutputDir": str(base_directory / "output"),
-        "ComfyModelRoot0": str(base_directory / "models" / "checkpoints"),
-        "CustomNodesDirectory": str(Path(submission.request["bundleDir"]) / "local_nodes"),
-        **(parameters or {}),
     }
-    check_parameters(submission, template, expected)
-    check_workflow(submission)
-    check_asset_references(submission)
+    if test_pack:
+        expected["ComfyModelRoot0"] = str(base_directory / "models" / "checkpoints")
+        expected["CustomNodesDirectory"] = str(
+            Path(submission.request["bundleDir"]) / "local_nodes"
+        )
+    return expected

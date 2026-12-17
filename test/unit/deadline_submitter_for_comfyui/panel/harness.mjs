@@ -23,7 +23,6 @@ function planFor(body) {
     name: "fox",
     parameters: [],
     values: {},
-    sources: [],
     attachments: { filenames: [`/input/${image}`], directories: [] },
   };
 }
@@ -743,6 +742,28 @@ if (scenario === "target-not-listed") {
   await ui.__loadFarms();
   result.canSubmitWithoutFarms = Boolean(ui.canSubmit());
 }
+if (scenario === "farm-region") {
+  // The library lists farms in every region. Each request for a farm's queues, defaults and jobs
+  // names the region it listed that farm in, and none for a farm it didn't give a region for.
+  api.handlers["/deadline/cloud/farms"] = async () => ({
+    farms: [
+      { farmId: "farm-1", displayName: "Farm", region: "eu-west-1" },
+      { farmId: "farm-2", displayName: "Other farm" },
+    ],
+  });
+  const before = api.calls.length;
+  await ui.loadAccount(true);
+  await submitAgain();
+  await ui.selectFarm("farm-2");
+  await ui.selectQueue("queue-1");
+  await submitAgain();
+  await ui.selectFarm("farm-1");
+  const paths = ["/deadline/cloud/queues", "/deadline/cloud/queue", "/deadline/cloud/set-defaults", "/deadline/jobs"];
+  result.requests = api.calls
+    .slice(before)
+    .filter(({ path }) => paths.includes(path))
+    .map(({ path, body }) => [path, body.farmId, body.region ?? null]);
+}
 if (scenario === "parse-bool") {
   // The panel reads a BOOL parameter as OpenJD and the submitter do.
   result.values = [
@@ -798,6 +819,28 @@ if (scenario === "popover") {
   state.account = null;
   result.partsWhileChecking = parts(popover());
 }
+if (scenario === "stale-warnings") {
+  // A workflow that can't be planned, such as one over Deadline Cloud's limits, keeps the last
+  // workflow's plan, whose warnings aren't this one's.
+  installDom();
+  const parts = () => {
+    const container = new NodeStub("div");
+    ui.__createView(container, ui.__popoverSections);
+    return container.children.at(-1).children.map(text);
+  };
+  api.handlers["/deadline/plan"] = async (body) => ({ ...planFor(body), warnings: ["An earlier warning."] });
+  await ui.loadPlan(true);
+  result.planned = parts();
+  // The route refuses it, as it does a workflow over the limits.
+  const fetchApi = api.fetchApi;
+  api.fetchApi = async (path, init) =>
+    path === "/deadline/plan"
+      ? { ok: false, status: 400, json: async () => ({ error: "This job is over Deadline Cloud's limits." }) }
+      : fetchApi.call(api, path, init);
+  await ui.loadPlan(true);
+  result.failed = parts();
+  api.fetchApi = fetchApi;
+}
 if (scenario === "toolbar-button") {
   // The toolbar button opens the popover when logged in, and the panel otherwise.
   installDom();
@@ -838,17 +881,6 @@ if (scenario === "toolbar-button") {
   };
   await ui.loadAccount(true);
   result.afterFailedCheck = shown();
-}
-if (scenario === "list-parameters") {
-  // The job runs as one task, so the lists' parameters aren't sent, and nor is splitTasks.
-  state.plan.sources = [{ parameter: "List1Items" }];
-  state.plan.parameters = [
-    { name: "List1Items", type: "STRING", default: "1-3" },
-    { name: "Seed", type: "INT", default: 5 },
-  ];
-  const sent = await submitAgain();
-  result.parameters = sent.parameters;
-  result.splitTasks = "splitTasks" in sent;
 }
 // A template's parameters: a path the submitter fills in, a path the artist can set, a number, a
 // list of choices, a checkbox, text, and one the panel hides, as ours hides Attach Custom Nodes.

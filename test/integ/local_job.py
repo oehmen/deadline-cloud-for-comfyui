@@ -22,13 +22,16 @@ from conftest import ComfyUI
 from image_checks import check_png_against_golden
 
 
-def run_captured_job(submission: Submission, comfy: ComfyUI, work: Path) -> Path:
+def run_captured_job(submission: Submission, comfy: ComfyUI, work: Path, tasks: int = 1) -> Path:
     """Return the fresh worker output directory; retain runner inputs and logs in work.
 
     Only the CPU runtime option differs from the captured workload values. OpenJD maps its
-    original paths to the retained bundle, copied model attachments, and independent empty worker
-    input/output directories. No template scripts are replaced, and no Deadline queue environment
-    or network upload is simulated.
+    original paths to the retained bundle, copied model attachments, and independent fresh worker
+    input/output directories, and runs every task of the RunWorkflow step, which must have tasks
+    tasks, in one session. The worker input directory gets a copy of each input file the bundle
+    attaches, at its path relative to ComfyUI's input directory, as job attachments downloads
+    them. No template scripts are replaced, and no Deadline queue environment or network upload
+    is simulated.
     """
     openjd = shutil.which("openjd")
     assert openjd is not None, "Install the integration dependencies: hatch run integ:sync"
@@ -63,22 +66,35 @@ def run_captured_job(submission: Submission, comfy: ComfyUI, work: Path) -> Path
     output_dir.mkdir()
     assert output_dir != comfy.base_directory / "output"
     assert not list(output_dir.iterdir())
+    _download_attached_inputs(submission, input_dir)
     original = Path(submission.request["bundleDir"])
     assert not original.exists(), "The original submission must be gone before replaying its copy."
+    rules = [
+        (str(original), submission.bundle),
+        (submission.parameters["InputDir"], input_dir),
+        (submission.parameters["OutputDir"], output_dir),
+    ]
     # Copy exactly the listed model inputs, outside the worker's default model directories.
-    # The render must find them through the template's mapped model-root configuration.
-    original_model_root = Path(submission.parameters["ComfyModelRoot0"])
+    # The render must find them through the template's mapped model-root configuration. A
+    # workflow of core nodes alone loads no model, so it has no model root.
+    model_root = submission.parameters.get("ComfyModelRoot0")
     worker_model_root = work / "model-attachments"
-    worker_model_root.mkdir()
-    references = yaml.safe_load((submission.bundle / "asset_references.yaml").read_text())
-    model_files = references["assetReferences"]["inputs"]["filenames"]
-    assert model_files, "The synthetic workflow must attach its mock checkpoint."
-    for filename in model_files:
-        source = Path(filename)
-        target = worker_model_root / source.relative_to(original_model_root)
-        target.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(source, target)
-        assert not target.samefile(source), "Worker models must be independent copies."
+    if model_root is not None:
+        original_model_root = Path(model_root)
+        worker_model_root.mkdir()
+        references = yaml.safe_load((submission.bundle / "asset_references.yaml").read_text())
+        model_files = [
+            Path(filename)
+            for filename in references["assetReferences"]["inputs"]["filenames"]
+            if Path(filename).is_relative_to(original_model_root)
+        ]
+        assert model_files, "The synthetic workflow must attach its mock checkpoint."
+        for source in model_files:
+            target = worker_model_root / source.relative_to(original_model_root)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(source, target)
+            assert not target.samefile(source), "Worker models must be independent copies."
+        rules.append((str(original_model_root), worker_model_root))
     template_path = submission.bundle / "template.yaml"
     template_bytes = template_path.read_bytes()
     template = yaml.safe_load(template_bytes)
@@ -90,12 +106,7 @@ def run_captured_job(submission: Submission, comfy: ComfyUI, work: Path) -> Path
         "version": "pathmapping-1.0",
         "path_mapping_rules": [
             {"source_path_format": "POSIX", "source_path": source, "destination_path": str(target)}
-            for source, target in (
-                (str(original), submission.bundle),
-                (submission.parameters["InputDir"], input_dir),
-                (submission.parameters["OutputDir"], output_dir),
-                (str(original_model_root), worker_model_root),
-            )
+            for source, target in rules
         ],
     }
     (work / "path-mapping.json").write_text(json.dumps(mappings, indent=2), encoding="utf-8")
@@ -212,7 +223,8 @@ def run_captured_job(submission: Submission, comfy: ComfyUI, work: Path) -> Path
     with result_path.open("w") as stdout, stderr_path.open("w") as stderr:
         process = subprocess.Popen(args, env=env, cwd=work, stdout=stdout, stderr=stderr)
         try:
-            process.wait(timeout=300)
+            # The server starts once per session; each task then runs on the warm server.
+            process.wait(timeout=300 + 30 * tasks)
         except subprocess.TimeoutExpired:
             timed_out = True
             process.send_signal(signal.SIGINT)
@@ -251,7 +263,7 @@ def run_captured_job(submission: Submission, comfy: ComfyUI, work: Path) -> Path
     (work / "openjd.log").write_text(messages, encoding="utf-8")
     assert result["status"] == "success", result
     assert result["step_name"] == "RunWorkflow", result
-    assert result["chunks_run"] == 1, result
+    assert result["chunks_run"] == tasks, result
     port_match = re.search(r"openjd_env: COMFYUI_PORT=(\d+)", messages)
     assert port_match, f"The worker never published its ComfyUI port. Logs: {work}"
     with socket.socket() as probe:
@@ -262,9 +274,29 @@ def run_captured_job(submission: Submission, comfy: ComfyUI, work: Path) -> Path
     assert template_path.read_bytes() == template_bytes, "The captured template was modified."
     configs = list(sessions.rglob("extra_model_paths.yaml"))
     assert len(configs) == 1, f"Expected one worker model-path config, found {configs}."
-    config = json.loads(configs[0].read_text(encoding="utf-8"))
-    assert config["attached_model_root_0"] == {"checkpoints": str(worker_model_root)}
+    # The template leaves the file empty when it has no folders to list, as for a workflow of
+    # core nodes alone, with no models or custom nodes attached.
+    text = configs[0].read_text(encoding="utf-8")
+    config = json.loads(text) if text.strip() else {}
+    if model_root is not None:
+        assert config["attached_model_root_0"] == {"checkpoints": str(worker_model_root)}
+    else:
+        assert not any(key.startswith("attached_model_root_") for key in config), config
     return output_dir
+
+
+def _download_attached_inputs(submission: Submission, input_dir: Path) -> None:
+    """Copy the input files the bundle attaches from ComfyUI's input directory, as job
+    attachments would download them to where InputDir is mapped. Only listed files are copied,
+    so a file the submitter forgot to attach is missing on the worker, as on a real one."""
+    references = yaml.safe_load((submission.bundle / "asset_references.yaml").read_text())
+    local_input = Path(submission.parameters["InputDir"])
+    for filename in references["assetReferences"]["inputs"]["filenames"]:
+        path = Path(filename)
+        if path.is_relative_to(local_input):
+            target = input_dir / path.relative_to(local_input)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(path, target)
 
 
 def check_rendered_job(

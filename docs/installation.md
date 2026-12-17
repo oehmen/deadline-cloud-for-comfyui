@@ -127,10 +127,10 @@ The script:
    panel's TypeScript into the JavaScript that ComfyUI serves.
 2. Copies the extension into `ComfyUI/custom_nodes/deadline-cloud-for-comfyui`. It copies only the
    files the extension runs: its Python package, the job template, the compiled panel, the setup
-   script, `__init__.py`, `LICENSE`, `NOTICE` and `README.md`. Anything else in your checkout, such
-   as `.npmrc`, credentials, logs or old builds, isn't copied. The script stops if one of those
-   files is a symlink or a Windows junction, since a link can point anywhere. If you cloned the
-   repository into `custom_nodes` yourself, it uses that copy where it is.
+   script, `__init__.py`, `LICENSE`, `NOTICE`, `README.md` and `docs/tasks.md`. Anything else in
+   your checkout, such as `.npmrc`, credentials, logs or old builds, isn't copied. The script stops
+   if one of those files is a symlink or a Windows junction, since a link can point anywhere. If you
+   cloned the repository into `custom_nodes` yourself, it uses that copy where it is.
 3. Finds the Deadline Cloud CLI. It uses the `deadline` on the `PATH` when it meets the
    [CLI requirements](#cli-requirements). Otherwise it creates a Python environment in the
    extension folder, in `.deadline-cli`, and installs `deadline[gui,console]>=0.61.0,<0.62` and

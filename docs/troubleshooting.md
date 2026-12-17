@@ -1,5 +1,8 @@
 # Troubleshooting
 
+For messages about workflows with lists, such as a Create List, and their tasks, see
+[Run lists as tasks](tasks.md#troubleshooting).
+
 - [In ComfyUI](#in-comfyui)
   - [The button or the panel doesn't appear](#the-button-or-the-panel-doesnt-appear)
   - [You can't log in, or your credentials don't work](#you-cant-log-in-or-your-credentials-dont-work)

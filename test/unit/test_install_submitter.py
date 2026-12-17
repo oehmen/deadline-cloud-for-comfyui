@@ -97,8 +97,14 @@ def test_runtime_files_include_every_tracked_package_file():
     git = shutil.which("git")
     if git is None:
         pytest.skip("git isn't on the PATH")
+    # Files that aren't committed yet count too, unless git ignores them, so a new module fails
+    # this before it's committed without being added.
     result = subprocess.run(
-        [git, "ls-files"], cwd=REPO_ROOT, capture_output=True, text=True, check=False
+        [git, "ls-files", "--cached", "--others", "--exclude-standard"],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
     )
     if result.returncode != 0:
         pytest.skip(f"{REPO_ROOT} isn't a git checkout")
@@ -610,10 +616,12 @@ def fake_node_tools(
     log = tmp_path / "npm.log"
     (bin_dir / "node").write_text(f"#!/bin/sh\necho {node_version}\n")
     web = "../src/deadline/comfyui_submitter/web"
+    # Every module the panel's build compiles.
+    compiled = " ".join(f"{web}/{name}" for name in install.PANEL_FILES)
     build = (
         'echo "error TS2304: Cannot find name" >&2; exit 2'
         if build_fails
-        else f"mkdir -p {web} && touch {web}/deadline_submit.js {web}/deadline_ui.js"
+        else f"mkdir -p {web} && touch {compiled}"
     )
     (bin_dir / "npm").write_text(
         f'#!/bin/sh\necho "$PWD $*" >> {log}\n'

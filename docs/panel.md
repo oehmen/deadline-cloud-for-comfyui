@@ -63,8 +63,12 @@ ComfyUI's output directory unless you change it.
 - **Log in**, for a Deadline Cloud monitor profile, opens Deadline Cloud monitor on the desktop of
   the machine that runs ComfyUI, and waits up to 10 minutes for you to finish. An AWS profile
   doesn't log in through the panel.
-- The farm, queue and storage profile you choose are saved as your Deadline Cloud defaults, so the
-  Deadline Cloud CLI and the other Deadline Cloud submitters on this machine use them too.
+- The farm list includes your farms in every AWS region that has Deadline Cloud. The panel loads
+  a farm's queues and submits its jobs in that farm's region, even when your AWS profile is set to
+  another region.
+- The farm, its region, the queue and the storage profile you choose are saved as your Deadline
+  Cloud defaults, so the Deadline Cloud CLI and the other Deadline Cloud submitters on this machine
+  use them too.
 - **Submit** waits until the chosen queue's parameters and
   [storage profiles](https://docs.aws.amazon.com/deadline-cloud/latest/userguide/storage-profile.html)
   have loaded. If the storage profile you used before isn't one of the queue's, the panel clears

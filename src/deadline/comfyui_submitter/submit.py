@@ -11,7 +11,7 @@ import os
 import re
 import shutil
 import sys
-from collections.abc import Callable, Collection, Iterable, Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -416,49 +416,23 @@ def _quoted(value: Any) -> str:
     return text if len(text) <= 40 else text[:39] + "…"
 
 
-# Task lists: the values that the comfy-cli job runs as separate tasks. Each source of them in the
-# workflow becomes its own task parameter, so tasks run every combination of their items. The job
-# template's task script selects each task's item, using these names, which
-# test_template_script.py keeps in step.
-# Core nodes that load every image in a folder of the input directory as a list.
-FOLDER_LOADERS = ("LoadImageDataSetFromFolder",)
 # Nodes whose folder input names a folder of the input directory, which is sent with the job.
 FOLDER_INPUT_NODES = (
-    *FOLDER_LOADERS,
+    "LoadImageDataSetFromFolder",
     "LoadImageTextDataSetFromFolder",
     "LoadVideoDataSetFromFolder",
     "LoadVideoTextDataSetFromFolder",
 )
-# The images that LoadImageDataSetFromFolder loads.
-IMAGE_EXTENSIONS = (".png", ".jpg", ".jpeg", ".webp")
 # The most files a folder loader's folder attaches, so the plan stays quick to make and to show.
 # The artist can add a bigger folder in the panel.
 MAX_FOLDER_FILES = 10_000
 # The most entries read in all the folders of one workflow's folder loaders: files, folders, and
 # links that lead out. A folder of empty folders or of links has no files to count.
 MAX_FOLDER_ENTRIES = 50_000
-# The _meta key that marks the nodes the task script splits, with the task parameter of each.
-ITEM_META = "deadline_item"
-# The images of a folder, as paths in the input directory, in the order its items are numbered.
-FILES_META = "deadline_files"
-# OpenJD allows 16 task parameters in a step.
-MAX_ITEM_SOURCES = 16
-# The most lists and folders a workflow's plan considers. Later ones run whole in each task. It
-# keeps planning a workflow with thousands of list nodes quick.
-MAX_PLANNED_SOURCES = 256
-# The most tasks a job can run: every combination of its lists' items. The panel has the same
-# limit.
-MAX_TASKS = 10_000
-# The longest range of a list's items, which is also the job parameter's maxLength.
-MAX_ITEM_RANGE_LENGTH = 1024
-# The line that marks the task script that selects each task's items, which it reads from its
-# NAME=NUMBER arguments. A job template without it runs whole lists.
-ITEMS_PLACEHOLDER = "ITEMS = {}"
-# The group of the job parameters that hold each list's items to run.
-TASKS_GROUP = "Tasks"
 
-# A Create List's item inputs: input0, input1 and so on, or inputs.input0 inside a subgraph. The
-# number is bounded so it's always safe to read, in the submitter and the task script.
+# A Create List's item inputs: input0, input1 and so on, or inputs.input0 as ComfyUI's node API
+# names them. The number is bounded so it's always safe to read, in the submitter and the task
+# script.
 _MAX_LIST_ITEM_DIGITS = 9
 _LIST_ITEM_INPUT = re.compile(rf"(inputs\.)?input\d{{1,{_MAX_LIST_ITEM_DIGITS}}}", re.ASCII)
 _ANY_LIST_ITEM_INPUT = re.compile(r"(inputs\.)?input\d+", re.ASCII)
@@ -466,12 +440,6 @@ _ANY_LIST_ITEM_INPUT = re.compile(r"(inputs\.)?input\d+", re.ASCII)
 _UNICODE_LIST_ITEM_INPUT = re.compile(r"(inputs\.)?input\d+")
 # The _meta keys the submitter writes for the task script. A workflow's own are dropped.
 _SUBMITTER_META_PREFIX = "deadline_"
-# The titles ComfyUI gives the nodes that list tasks. Any other title is one the artist gave.
-_DEFAULT_TITLES = {
-    "CreateList": "Create List",
-    "LoadImageDataSetFromFolder": "Load Image (from Folder)",
-}
-_ITEMS_PLACEHOLDER_LINE = re.compile(rf"^[ \t]*{re.escape(ITEMS_PLACEHOLDER)}[ \t]*$", re.MULTILINE)
 
 
 def input_path(input_dir: Path | str, name: Any) -> Path | None:
@@ -596,18 +564,19 @@ def list_input_folders(
 def _list_folder(folder: Path, root: Path, budget: _Budget) -> FolderFiles:
     """
     The files in a folder and its subfolders, and the entries that lead out of root, the real
-    path of ComfyUI's input folder. Every entry is resolved, not only symbolic links, since Python
-    doesn't count a Windows directory junction as one. A link to a folder in the input folder
-    isn't followed, so walking can't loop. A link to a file in it is attached under its own name.
+    path of ComfyUI's input folder. Each symbolic link and Windows directory junction is
+    resolved; any other entry of a folder inside root is inside it too, so the walk stays linear
+    in the folder's size. A link to a folder in the input folder isn't followed, so walking can't
+    loop. A link to a file in it is attached under its own name.
     """
     files: list[Path] = []
     outside: list[Path] = []
     pending = [folder]
     while pending:
         directory = pending.pop()
-        names = []
+        # (name, whether it's a link or junction, whether it's a folder, whether it's a file)
+        found: list[tuple[str, bool, bool, bool]] = []
         try:
-            real_directory = str(real_path(directory))
             with os.scandir(directory) as entries:
                 for entry in entries:
                     budget.left -= 1
@@ -616,133 +585,40 @@ def _list_folder(folder: Path, root: Path, budget: _Budget) -> FolderFiles:
                             too_big=f"takes the workflow's folders past {MAX_FOLDER_ENTRIES:,} "
                             "entries"
                         )
-                    names.append(entry.name)
+                    try:
+                        linked = entry.is_symlink() or entry.is_junction()
+                        found.append(
+                            (
+                                entry.name,
+                                linked,
+                                not linked and entry.is_dir(follow_symlinks=False),
+                                not linked and entry.is_file(follow_symlinks=False),
+                            )
+                        )
+                    except OSError:
+                        continue
         except (OSError, ValueError):
             continue
-        for name in sorted(names):
+        for name, linked, is_dir, is_file in sorted(found):
             path = directory / name
-            try:
-                real = real_path(path)
-            except (OSError, ValueError):
-                continue
-            if not real.is_relative_to(root):
-                outside.append(path)
-            elif path.is_dir():
-                if str(real) == os.path.join(real_directory, name):
+            if not linked:
+                if is_dir:
                     pending.append(path)
-            elif path.is_file():
-                files.append(path)
-                if len(files) > MAX_FOLDER_FILES:
-                    return FolderFiles(too_big=f"has more than {MAX_FOLDER_FILES:,} files")
+                elif is_file:
+                    files.append(path)
+            else:
+                try:
+                    real = real_path(path)
+                except (OSError, ValueError):
+                    continue
+                if not real.is_relative_to(root):
+                    outside.append(path)
+                elif path.is_file():
+                    # A link to a folder in the input folder isn't followed.
+                    files.append(path)
+            if len(files) > MAX_FOLDER_FILES:
+                return FolderFiles(too_big=f"has more than {MAX_FOLDER_FILES:,} files")
     return FolderFiles(sorted(files), sorted(outside))
-
-
-def folder_images(folder: Path, files: Iterable[Path]) -> list[str]:
-    """
-    The names of the images in folder itself, of its attached files, that
-    LoadImageDataSetFromFolder loads, in name order. Only attached images can be a task's item.
-    """
-    return sorted(
-        path.name
-        for path in files
-        if path.parent == folder and path.name.lower().endswith(IMAGE_EXTENSIONS)
-    )
-
-
-@dataclass
-class ItemSource:
-    """A node whose items can run as separate tasks."""
-
-    # The task parameter that selects the item, such as "List12". Its job parameter, "List12Items",
-    # holds the range to run.
-    name: str
-    label: str
-    count: int
-    # "list" or "folder".
-    kind: str = "list"
-    # The items, as far as the submitter knows them, for the job parameter's description.
-    values: list[str] = field(default_factory=list)
-    # Whether it gets a task parameter. A step can have only MAX_ITEM_SOURCES of them.
-    enabled: bool = True
-    # The job parameter's default range of item numbers.
-    range: str = ""
-    node_id: str = ""
-    # What the panel calls it. The label names the node.
-    title: str = ""
-
-    def __post_init__(self) -> None:
-        self.range = self.range or f"1-{self.count}"
-        self.title = self.title or self.label
-
-    @property
-    def parameter(self) -> str:
-        """The job parameter that holds the range of items to run."""
-        return f"{self.name}Items"
-
-
-# OpenJD identifiers are at most 64 characters, and a list's job parameter adds "Items".
-MAX_SOURCE_NAME = 64 - len("Items")
-
-
-# One part of a range of item numbers, with spaces allowed around "-" and ":", as in the panel.
-# Item numbers are capped at 9 digits, far past any list, so int() never reaches Python's limit.
-_ITEM_RANGE_PART = re.compile(r"(\d{1,9})(?:\s*-\s*(\d{1,9})(?:\s*:\s*(\d{1,9}))?)?", re.ASCII)
-
-
-def check_item_range(source: ItemSource, value: Any) -> tuple[str, int]:
-    """
-    Checks the range of a list's items to run, as OpenJD and the task script take it: "0" on its
-    own, or item numbers from 1 to the list's count, in parts that don't overlap. The panel checks
-    it against the plan it made, so this catches a list that changed since. Returns the range as
-    it's submitted, without spaces, and how many items it runs, which is 1 for "0". Raises
-    SubmitError.
-    """
-    text = str(value).strip()
-    if text == "0":
-        return "0", 1
-    if len(text) > MAX_ITEM_RANGE_LENGTH:
-        raise SubmitError(
-            f"{source.title}: a range of items can be at most {MAX_ITEM_RANGE_LENGTH} characters."
-        )
-    spans: list[tuple[int, int]] = []
-    parts: list[str] = []
-    count = 0
-    for part in text.split(","):
-        match = _ITEM_RANGE_PART.fullmatch(part.strip())
-        if match:
-            start, end, step = int(match[1]), int(match[2] or match[1]), int(match[3] or 1)
-        if not match or end < start or step < 1:
-            raise SubmitError(
-                f"{source.title}: use item numbers such as 1-{source.count} or 2,3, not {text!r}."
-            )
-        spans.append((start, start + (end - start) // step * step))
-        count += (end - start) // step + 1
-        parts.append(
-            str(start) if end == start else f"{start}-{end}" + (f":{step}" if step > 1 else "")
-        )
-    spans.sort()
-    if any(spans[i][1] >= spans[i + 1][0] for i in range(len(spans) - 1)):
-        raise SubmitError(f"{source.title}: {text!r} lists an item more than once.")
-    if spans[0][0] < 1 or spans[-1][1] > source.count:
-        raise SubmitError(
-            f"{source.title} has {source.count} items, so it can't run {text!r}. Read the "
-            "workflow again, then choose its items."
-        )
-    return ",".join(parts), count
-
-
-def check_task_count(counts: Iterable[int]) -> int:
-    """
-    The number of tasks that the lists' item counts make, since tasks run every combination of
-    them. Raises SubmitError when it's over MAX_TASKS.
-    """
-    total = math.prod(counts)
-    if total > MAX_TASKS:
-        raise SubmitError(
-            f"The job would run {total:,} tasks, every combination of its lists' items, which is "
-            f"over the limit of {MAX_TASKS:,}. Choose fewer items, or run a list whole with 0."
-        )
-    return total
 
 
 def without_submitter_meta(workflow: dict[str, Any]) -> dict[str, Any]:
@@ -758,347 +634,6 @@ def without_submitter_meta(workflow: dict[str, Any]) -> dict[str, Any]:
             for key in [key for key in meta if str(key).startswith(_SUBMITTER_META_PREFIX)]:
                 del meta[key]
     return workflow
-
-
-@dataclass
-class TaskLists:
-    """What plan_task_lists found in a workflow."""
-
-    # The workflow with each split node marked.
-    workflow: dict[str, Any]
-    # Every source found, in workflow order.
-    sources: list[ItemSource] = field(default_factory=list)
-    warnings: list[str] = field(default_factory=list)
-
-    @property
-    def active(self) -> list[ItemSource]:
-        """The sources whose items run as separate tasks."""
-        return [source for source in self.sources if source.enabled]
-
-
-def _unique_name(name: str, suffix: str) -> str:
-    """name with suffix added, shortened so that it's still a valid OpenJD identifier."""
-    # A very long node ID keeps its end, which tells it apart, and name keeps its first letter.
-    suffix = suffix[-(MAX_SOURCE_NAME - 1) :]
-    return name[: MAX_SOURCE_NAME - len(suffix)] + suffix
-
-
-def _identifier(text: str) -> str:
-    name = re.sub(r"[^A-Za-z0-9_]+", "_", text).strip("_")
-    return ("_" + name if name[:1].isdigit() else name)[:48]
-
-
-def _renamed_title(node: dict[str, Any]) -> str | None:
-    """The title an artist gave a node, if they renamed it."""
-    title = (node.get("_meta") or {}).get("title")
-    default = _DEFAULT_TITLES.get(str(node.get("class_type")))
-    return str(title).strip() or None if title and title != default else None
-
-
-def _source_name(kind: str, node_id: str, node: dict[str, Any]) -> str:
-    """
-    The task parameter's name: the node's title, when the artist renamed it, so a list called
-    Subject is the Subject column in Deadline Cloud monitor. Otherwise the kind and node ID, such
-    as List12.
-    """
-    title = _renamed_title(node)
-    name = _identifier(title) if title else ""
-    # A node inside a subgraph has an API ID like "57:27".
-    return name or (kind.capitalize() + re.sub(r"[^A-Za-z0-9_]", "_", node_id))[:MAX_SOURCE_NAME]
-
-
-def _consumers(workflow: dict[str, Any]) -> dict[str, list[tuple[dict[str, Any], str]]]:
-    """
-    Each node's consumers: the (node, input name) pairs that its outputs connect to. It's built
-    once for the workflow, so naming every list doesn't read the whole workflow again for each.
-    """
-    consumers: dict[str, list[tuple[dict[str, Any], str]]] = {}
-    for other in workflow.values():
-        for key, value in (other.get("inputs") or {}).items():
-            if isinstance(value, list) and len(value) == 2 and isinstance(value[1], int):
-                consumers.setdefault(str(value[0]), []).append((other, key))
-    return consumers
-
-
-def _connection_title(
-    node_id: str, consumers: Mapping[str, list[tuple[dict[str, Any], str]]]
-) -> str | None:
-    """What a node's output connects to, such as "Image Scale · width" or "Image Scale · width +1"."""
-    connections = consumers.get(str(node_id), [])
-    if not connections:
-        return None
-    other, key = connections[0]
-    name = (other.get("_meta") or {}).get("title") or other.get("class_type")
-    more = f" +{len(connections) - 1}" if len(connections) > 1 else ""
-    return f"{name} · {key}{more}"
-
-
-def _list_items(inputs: dict[str, Any], workflow: dict[str, Any]) -> list[str]:
-    """
-    What a Create List's items are, in the order the task script numbers them, for the panel to
-    preview: a typed value, the value of a primitive node wired into it, or the wired node's name.
-    """
-    keys = sorted(
-        (key for key in inputs if _LIST_ITEM_INPUT.fullmatch(key)),
-        # "input12" or "inputs.input12".
-        key=lambda key: int(key.rsplit("input", 1)[1]),
-    )
-    items = []
-    for key in keys:
-        value = inputs[key]
-        if isinstance(value, list) and len(value) == 2:
-            node = workflow.get(str(value[0]))
-            node = node if isinstance(node, dict) else {}
-            primitive = (node.get("inputs") or {}).get("value")
-            if isinstance(primitive, (str, int, float)) and not isinstance(primitive, bool):
-                value = primitive
-            else:
-                title = (node.get("_meta") or {}).get("title") or node.get("class_type")
-                value = f"{title or 'node'} #{value[0]}"
-        items.append(str(value))
-    return items
-
-
-def _source_title(
-    source: ItemSource,
-    workflow: dict[str, Any],
-    consumers: Mapping[str, list[tuple[dict[str, Any], str]]],
-) -> str:
-    """
-    Names a source for the panel by what it changes: its node's given title or what its output
-    connects to, and otherwise its label. A folder's label names the folder.
-    """
-    node = workflow[source.node_id]
-    renamed = _renamed_title(node)
-    if renamed or source.kind == "folder":
-        return renamed or source.label
-    return _connection_title(source.node_id, consumers) or source.label
-
-
-def _some(labels: list[str], shown: int = 5) -> str:
-    """The first few labels, and how many more there are."""
-    more = f", and {len(labels) - shown} more" if len(labels) > shown else ""
-    return ", ".join(labels[:shown]) + more
-
-
-def plan_task_lists(
-    api_workflow: dict[str, Any], input_dir: Path | None = None, reserved: Collection[str] = ()
-) -> TaskLists:
-    """
-    Finds the values in a workflow that the comfy-cli job can run as separate tasks: the items of
-    Create List nodes and the images in the folders of folder loaders. Each is its own source of
-    items, and tasks run every combination of them. reserved lists the job template's parameter
-    names, which the lists' job parameters steer clear of.
-    """
-    # The task script follows the submitter's _meta keys, so a shared workflow's own could make a
-    # node follow another list's items, or load files the panel never showed.
-    workflow = without_submitter_meta(api_workflow)
-    plan = TaskLists(workflow)
-    consumers = _consumers(workflow)
-    base = Path(os.path.abspath(input_dir)) if input_dir else None
-    # Each folder's items are its attached images, as get_local_assets lists them. An image that
-    # links outside the input directory, or is in a folder that does or that's too big to attach,
-    # isn't attached, so it can't be one of a task's items. Folders are only listed when a folder
-    # loader could be split.
-    listed: dict[Path, FolderFiles] | None = None
-    too_big: list[tuple[str, str]] = []
-    unplanned = 0
-    for node_id, node in workflow.items():
-        class_type = node.get("class_type")
-        inputs = node.get("inputs", {})
-        meta = node.get("_meta")
-        if not isinstance(meta, dict):
-            meta = node["_meta"] = {}
-        source: ItemSource | None = None
-        if class_type in ("CreateList", *FOLDER_LOADERS) and (
-            len(plan.sources) >= MAX_PLANNED_SOURCES
-        ):
-            unplanned += 1
-        elif class_type == "CreateList":
-            values = _list_items(inputs, workflow)
-            if len(values) > 1:
-                source = ItemSource(
-                    "", f"Create List #{node_id}", len(values), values=values, node_id=node_id
-                )
-        elif class_type in FOLDER_LOADERS:
-            folder = inputs.get("folder")
-            directory = input_path(base, folder) if base else None
-            if directory and base and listed is None:
-                listed = list_input_folders(workflow, base)
-            listing = listed.get(directory) if directory and listed else None
-            files: list[str] = []
-            if listing and listing.too_big:
-                too_big.append((f"Folder {_quoted(folder)} (#{_quoted(node_id)})", listing.too_big))
-            elif directory and listing:
-                files = folder_images(directory, listing.files)
-            if directory and base and len(files) > 1:
-                # Relative to the input directory, which the job maps, whatever the workflow's
-                # folder says, such as an absolute path on this machine or one with "..".
-                relative = directory.relative_to(base).as_posix()
-                meta[FILES_META] = [f"{relative}/{name}" for name in files]
-                source = ItemSource(
-                    "",
-                    f"Folder {folder} (#{node_id})",
-                    len(files),
-                    "folder",
-                    files,
-                    node_id=node_id,
-                )
-        if source:
-            source.name = _source_name(source.kind, node_id, node)
-            source.title = _source_title(source, workflow, consumers)
-            plan.sources.append(source)
-    if unplanned:
-        plan.warnings.append(
-            f"Deadline Cloud reads up to {MAX_PLANNED_SOURCES} lists and folders in a workflow, so "
-            f"{unplanned} more run whole in each task."
-        )
-    if len(too_big) == 1:
-        label, reason = too_big[0]
-        plan.warnings.append(f"{label} {reason}, so it isn't attached or split into tasks.")
-    elif too_big:
-        plan.warnings.append(
-            "These folders are too big to attach, so they aren't split into tasks: "
-            f"{_some([label for label, _ in too_big])}."
-        )
-    # Two lists the artist gave the same title keep it, with their node IDs, and a number when that's
-    # taken too.
-    names: set[str] = set()
-
-    def taken(name: str) -> bool:
-        # reserved holds the job template's own parameter names, which a list's can't repeat.
-        return name in names or f"{name}Items" in reserved
-
-    for source in plan.sources:
-        if taken(source.name):
-            name, node = source.name, re.sub(r"[^A-Za-z0-9_]", "_", source.node_id)
-            source.name, number = _unique_name(name, f"_{node}"), 2
-            while taken(source.name):
-                source.name, number = _unique_name(name, f"_{node}_{number}"), number + 1
-        names.add(source.name)
-    active = plan.active
-    for source in active[MAX_ITEM_SOURCES:]:
-        source.enabled = False
-    if len(active) > MAX_ITEM_SOURCES:
-        plan.warnings.append(
-            f"Deadline Cloud splits up to {MAX_ITEM_SOURCES} fields into tasks, so these run "
-            f"whole in each task: {_some([s.label for s in active[MAX_ITEM_SOURCES:]])}."
-        )
-    # Mark the nodes of the sources that run as separate tasks. The task script runs others whole.
-    for source in plan.active:
-        workflow[source.node_id]["_meta"][ITEM_META] = source.name
-    for node in workflow.values():
-        if not node["_meta"]:
-            del node["_meta"]
-    return plan
-
-
-# OpenJD refuses Unicode's control characters in a label, and all but line breaks and tabs in a
-# description. A list item, a folder name or a file name can hold one.
-_LABEL_CONTROL_CHARACTERS = re.compile(r"[\x00-\x1f\x7f-\x9f]")
-_DESCRIPTION_CONTROL_CHARACTERS = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")
-
-
-def _item_parameters(source: ItemSource) -> dict[str, Any]:
-    """The job parameter that holds the range of a source's items to run."""
-    shown = []
-    for index, value in enumerate(source.values, start=1):
-        shown.append(f"{index}: {value[:60]}{'...' if len(value) > 60 else ''}")
-        if index == 10 and source.count > 10:
-            shown.append(f"and {source.count - 10} more")
-            break
-    description = (
-        f"The items of {source.label} to run as separate tasks, numbered from 1, for example "
-        f'"1-{source.count}" or "2,3". "0" on its own runs the whole list in each task. Every '
-        "combination of the lists is a task."
-    )
-    if shown:
-        description += " Items: " + "; ".join(shown) + "."
-    return {
-        "name": source.parameter,
-        "type": "STRING",
-        "maxLength": MAX_ITEM_RANGE_LENGTH,
-        "userInterface": {
-            "control": "LINE_EDIT",
-            "label": _LABEL_CONTROL_CHARACTERS.sub(" ", source.label)[:64],
-            "groupLabel": TASKS_GROUP,
-        },
-        "default": source.range,
-        "description": _DESCRIPTION_CONTROL_CHARACTERS.sub(" ", description)[:2048],
-    }
-
-
-def _task_lists_step(job_template: dict[str, Any]) -> dict[str, Any] | None:
-    """The step whose task script has the line that selects each task's items, if any."""
-    for step in job_template.get("steps") or []:
-        if not isinstance(step, dict):
-            continue
-        files = (step.get("script") or {}).get("embeddedFiles") or []
-        if any(
-            isinstance(file, dict) and _ITEMS_PLACEHOLDER_LINE.search(str(file.get("data", "")))
-            for file in files
-        ):
-            return step
-    return None
-
-
-def _has_task_parameters(step: dict[str, Any]) -> bool:
-    space = step.get("parameterSpace")
-    return isinstance(space, dict) and bool(space.get("taskParameterDefinitions"))
-
-
-def template_supports_task_lists(template: Path) -> bool:
-    """
-    Whether the submitter can add the workflow's lists to a job template as task parameters: its
-    task script has the line that selects each task's items, and that step has no task parameters
-    of its own, which the lists' names, number and combination would have to fit around. The
-    template is parsed first, since a JSON template keeps each script on one line, with escaped
-    newlines.
-    """
-    try:
-        step = _task_lists_step(read_job_template(template))
-    except SubmitError:
-        return False
-    return step is not None and not _has_task_parameters(step)
-
-
-def template_has_own_task_parameters(template: Path) -> bool:
-    """Whether the step that selects each task's items already has task parameters."""
-    try:
-        step = _task_lists_step(read_job_template(template))
-    except SubmitError:
-        return False
-    return step is not None and _has_task_parameters(step)
-
-
-def add_task_lists(template: dict[str, Any], sources: list[ItemSource]) -> dict[str, Any]:
-    """
-    Returns a copy of a job template with a job parameter and a task parameter for each list, in
-    the step whose task script has the ITEMS placeholder. The task script gets each task's items
-    as NAME=NUMBER arguments, so no value is written into its code. A studio template's other
-    steps are left as they are.
-    """
-    template = copy.deepcopy(template)
-    definitions = template.setdefault("parameterDefinitions", [])
-    # Task lists follow the workflow parameters.
-    at = len(definitions)
-    for index, definition in enumerate(definitions):
-        if (definition.get("userInterface") or {}).get("groupLabel") == "Workflow Parameters":
-            at = index + 1
-    definitions[at:at] = [_item_parameters(source) for source in sources]
-    step = _task_lists_step(template)
-    if step is None:
-        return template
-    on_run = step.setdefault("script", {}).setdefault("actions", {}).setdefault("onRun", {})
-    on_run.setdefault("args", []).extend(
-        f"{source.name}={{{{Task.Param.{source.name}}}}}" for source in sources
-    )
-    space = step.setdefault("parameterSpace", {})
-    space.setdefault("taskParameterDefinitions", []).extend(
-        {"name": source.name, "type": "INT", "range": f"{{{{Param.{source.parameter}}}}}"}
-        for source in sources
-    )
-    return template
 
 
 def _dump_template(job_template: dict[str, Any]) -> str:
@@ -1196,11 +731,8 @@ def get_safe_path(user_input: str, base_dir: Path | str) -> Path:
     return Path(target)
 
 
-def read_job_template(template: Path, sources: list[ItemSource] | None = None) -> dict[str, Any]:
-    """
-    Reads a YAML or JSON job template, with a parameter for each of the workflow's sources of work
-    items.
-    """
+def read_job_template(template: Path) -> dict[str, Any]:
+    """Reads a YAML or JSON job template."""
     import yaml
 
     try:
@@ -1210,7 +742,7 @@ def read_job_template(template: Path, sources: list[ItemSource] | None = None) -
         raise SubmitError(f"Couldn't read the job template {template}: {e}")
     if not isinstance(base, dict):
         raise SubmitError(f"The job template {template} isn't a YAML or JSON object.")
-    return add_task_lists(base, sources) if sources else base
+    return base
 
 
 # The worker capabilities that the panel has their own fields for. Other names are custom ones.
@@ -1464,20 +996,20 @@ def create_job_bundle(
     dest_dir: Path,
     now: datetime | None = None,
     requirements: dict[str, Any] | None = None,
-    sources: list[ItemSource] | None = None,
     description: str | None = None,
     edit: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
 ) -> tuple[Path, Path]:
     """
     Creates <dest_dir>/<timestamp>_<name>/ with the job template and the API-format workflow, and
     returns the bundle directory and the workflow file. They have to outlive the submitter dialog
-    and the job attachments upload. The template is copied as it is, unless the workflow has
-    task lists, an edit callback is supplied, or the artist changed its host requirements or description.
+    and the job attachments upload. The template is copied as it is, unless edit changes it, such
+    as with the workflow's task parameters, or the artist changed its host requirements or
+    description.
     """
     suffix = ".json" if template.suffix.lower() == ".json" else ".yaml"
     text = None
-    if sources or edit is not None or requirements is not None or description:
-        job_template = read_job_template(template, sources)
+    if edit is not None or requirements is not None or description:
+        job_template = read_job_template(template)
         if edit is not None:
             job_template = edit(job_template)
         if description:

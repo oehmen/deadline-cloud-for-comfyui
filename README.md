@@ -81,10 +81,21 @@ The panel in ComfyUI's sidebar has all of the job's settings. See
 
 <img src="docs/images/panel-full-window.png" alt="ComfyUI with the Deadline Cloud panel open in the sidebar beside the default workflow.">
 
+## Run a workflow once per list item
+
+When a workflow has a list, such as the prompts wired into a **Create List** or the images in a
+**Load Image (from Folder)** folder, **Run** renders every item locally. On Deadline Cloud, each
+item runs as its own task, and tasks run in parallel on as many workers as the queue's fleets
+provide. Each task adds its item to the output file names, such as `ComfyUI_text-1_00001_.png`,
+and a local **Run** names its files the same way. If you already use these nodes, your jobs now
+have a task for each item, and your file names have the item in them. There's nothing to set up:
+see [Run lists as tasks](docs/tasks.md) for step-by-step examples.
+
 ## Limitations
 
 - Windows workers can't run the job yet. See [Workers](docs/job-reference.md#workers).
-- A workflow runs as one task. See [Workflows with lists](docs/job-reference.md#workflows-with-lists).
+- Lists that can't be split into tasks, such as lists in branches that never meet, run in one
+  task. See [When the job runs as one task](docs/tasks.md#when-the-job-runs-as-one-task).
 - The panel can't log out or switch the AWS profile it uses. Use `deadline config gui` from the
   [Deadline Cloud CLI](https://github.com/aws-deadline/deadline-cloud).
 - Custom nodes are attached from your machine. See [Custom nodes](docs/attachments.md#custom-nodes).
@@ -98,6 +109,8 @@ See [Security](docs/security.md) for the supported setup and what a job shares.
 - [Installation](docs/installation.md): the Deadline Cloud submitter installer, installing
   without prompts, upgrading, uninstalling and installing from source
 - [Using the submitter](docs/panel.md): the popover and every section of the panel
+- [Run lists as tasks](docs/tasks.md): how Create List and Load Image (from Folder) run as tasks,
+  output file names and troubleshooting
 - [Attachments](docs/attachments.md): what the job attaches, and what it leaves out
 - [Job reference](docs/job-reference.md): the job template, workers, parameters, timeouts, host
   requirements and the job bundle

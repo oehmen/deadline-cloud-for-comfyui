@@ -90,5 +90,12 @@ defaults:
 
 The panel shows the template's other visible parameters under
 **Advanced settings > Job parameters**, and its host requirements under
-**Advanced settings > Host requirements**. When a template's step has task parameters of its own,
-the workflow's lists run whole in each of its tasks, and the panel warns about it.
+**Advanced settings > Host requirements**.
+
+A workflow's [lists](tasks.md) run as tasks only when a step's task script has the extension's
+`TASK_VALUES = {}` line, on a line of its own, and that step has no task parameters of its own.
+The extension adds a task parameter for each list to that step, and passes each task's values to
+its script as `NAME=VALUE` arguments, so base the step on the extension's `RunWorkflow`. Otherwise
+the lists run whole, in one task, or in each task of a step with task parameters of its own, and
+the panel warns about it. See
+[When the job runs as one task](tasks.md#when-the-job-runs-as-one-task).

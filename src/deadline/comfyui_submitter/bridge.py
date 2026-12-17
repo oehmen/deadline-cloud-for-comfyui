@@ -54,7 +54,7 @@ def emit(event: str, **data: Any) -> None:
 
 
 def _config(request: dict[str, Any]):
-    """The Deadline Cloud config, with the request's farm, queue and storage profile."""
+    """The Deadline Cloud config, with the request's farm, its region, queue and storage profile."""
     from deadline.client.config import config_file
 
     config = config_file.read_config()
@@ -65,7 +65,16 @@ def _config(request: dict[str, Any]):
     ):
         if key in request:
             config_file.set_setting(setting, str(request[key] or ""), config=config)
+    # The library calls the farm in the region this setting names. The config keeps one for each
+    # farm, so it's set after the farm. Without a region, the farm keeps the one the config has.
+    if request.get("farmId") and request.get("region"):
+        config_file.set_setting("defaults.farm_region", str(request["region"]), config=config)
     return config
+
+
+def _farm(request: dict[str, Any]) -> dict[str, Any]:
+    """The request's farm and its region, so the library calls the farm in its own region."""
+    return {key: request[key] for key in ("farmId", "region") if key in request}
 
 
 def status(request: dict[str, Any]) -> dict[str, Any]:
@@ -107,7 +116,12 @@ def farms(request: dict[str, Any]) -> dict[str, Any]:
     response = api.list_farms(config=_config({}))
     return {
         "farms": [
-            {"farmId": farm["farmId"], "displayName": farm.get("displayName", farm["farmId"])}
+            {
+                "farmId": farm["farmId"],
+                "displayName": farm.get("displayName", farm["farmId"]),
+                # The library lists farms in every region, and says which each one is in.
+                **({"region": farm["region"]} if farm.get("region") else {}),
+            }
             for farm in response.get("farms", [])
         ]
     }
@@ -116,7 +130,7 @@ def farms(request: dict[str, Any]) -> dict[str, Any]:
 def queues(request: dict[str, Any]) -> dict[str, Any]:
     from deadline.client import api
 
-    response = api.list_queues(config=_config({}), farmId=request["farmId"])
+    response = api.list_queues(config=_config(_farm(request)), farmId=request["farmId"])
     return {
         "queues": [
             {"queueId": queue["queueId"], "displayName": queue.get("displayName", queue["queueId"])}
@@ -159,7 +173,7 @@ def queue(request: dict[str, Any]) -> dict[str, Any]:
     """
     from deadline.client import api
 
-    config = _config({})
+    config = _config(_farm(request))
     parameters = api.get_queue_parameter_definitions(
         farmId=request["farmId"], queueId=request["queueId"], config=config
     )
@@ -191,12 +205,14 @@ DEFAULT_IDS = {
     "queueId": re.compile(r"queue-[0-9a-f]{32}"),
     "storageProfileId": re.compile(r"sp-[0-9a-f]{32}"),
 }
+# What a region name looks like: a host name label, as botocore checks it.
+REGION = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?")
 
 
 def set_defaults(request: dict[str, Any]) -> dict[str, Any]:
     """
-    Saves the farm, queue and storage profile as the defaults. Every ID is checked before
-    anything is saved: the config names sections after the farm ID.
+    Saves the farm, its region, the queue and the storage profile as the defaults. Every value
+    is checked before anything is saved: the config names sections after the farm ID.
     """
     from deadline.client.config import config_file
 
@@ -204,7 +220,11 @@ def set_defaults(request: dict[str, Any]) -> dict[str, Any]:
         value = request.get(key, "")
         if not isinstance(value, str) or (value and not pattern.fullmatch(value)):
             raise ValueError(f"{key} isn't a Deadline Cloud ID.")
-    config_file.write_config(_config({key: request[key] for key in DEFAULT_IDS if key in request}))
+    region = request.get("region")
+    if region is not None and not (isinstance(region, str) and REGION.fullmatch(region)):
+        raise ValueError("region isn't an AWS region name.")
+    keys = (*DEFAULT_IDS, "region")
+    config_file.write_config(_config({key: request[key] for key in keys if key in request}))
     return {}
 
 

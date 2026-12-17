@@ -143,10 +143,13 @@ parameter file keeps captured workload values, drops queue-only parameters,
 and explicitly selects `ComfyUIArgs=--cpu` for this local test. OpenJD path mappings
 point deleted original bundle paths to the retained bundle, map the original model folder to
 independent copies of exactly the listed model attachments, and map input and output paths
-to new, empty worker directories. Models are copied outside the worker's default model
-directories; the test checks that the worker's extra model paths configuration uses the mapped
-folder. A separate ComfyUI source copy
-excludes the UI's models, custom nodes, state, and `extra_model_paths.yaml`.
+to new worker directories. The output directory starts empty; the input directory gets a copy
+of only the input files the bundle's `asset_references.yaml` attaches, at their paths relative
+to ComfyUI's input folder, as job attachments would download them. Models are copied outside
+the worker's default model directories; the test checks that the worker's extra model paths
+configuration uses the mapped folder. A workflow of core nodes alone loads no model, so it has
+no model folder to map. A separate ComfyUI source copy excludes the UI's models, custom nodes,
+state, and `extra_model_paths.yaml`.
 
 The real template starts its own ComfyUI server through comfy-cli, executes the
 captured workflow with `comfy run`, and stops the server. The test requires a
@@ -185,6 +188,43 @@ stderr, the preserved session directory, `local.png`, and worker output remain u
 temporary test directory. To retain them at a chosen location, pass a **new**
 directory: `hatch run integ:test test/integ --basetemp=/tmp/my-new-comfyui-run`.
 Pytest replaces an existing `--basetemp` directory.
+
+## What the list workflows check
+
+`test_list_tasks.py` runs workflows whose lists come from core nodes: Create List and Load Image
+(from Folder). Its workflows use the test pack's `DeadlineTestValueSampler`, whose fields are named
+like KSampler's `seed` and `cfg` and CLIP Text Encode's `text`, and whose 64×64 image is a solid
+color derived from a SHA-256 of its values. `image_checks.value_color` computes the same color on
+its own, so every image shows which values made it. The folder case writes solid-color PNGs, and a
+JPEG with an EXIF rotation, into ComfyUI's input folder; they're generated, not checked in.
+
+`graphs.py` builds each workflow in the browser through ComfyUI's LiteGraph API, setting widgets by
+name and connecting slots by name, as an artist does. `task_checks.py` holds the checks that the
+workflow cases share. Each case:
+
+1. Clicks **Run** and checks every file the local run saves: its name, with each item added to the
+   Save node's prefix (`Folder_image-bag_00001_.png`), and its pixels.
+2. Checks the side panel: its drawers are unchanged, with no Tasks section, and Submit is on. Then
+   submits from the quick submit popover, whose confirmation names the job and the job ID it
+   created.
+3. Creates the job with openjd-model and checks its tasks, in OpenJD's order, as Deadline Cloud
+   monitor shows their parameters (`seed=1`, `image=bag`).
+4. Checks that the bundle attaches the input files the workflow loads, and the test node pack and
+   its mock checkpoint only when the workflow uses them.
+5. Runs every task of the captured bundle with OpenJD on the ComfyUI copy, in one session. The
+   worker must write the local run's file names, with the same pixels.
+
+The suite keeps to the basic flows, which need a real ComfyUI and OpenJD; the unit tests cover the
+rest of the planning, naming, the one-task cases and the limits. Its tests:
+
+- `test_create_list_items_run_as_tasks_named_like_a_local_run`, for each of:
+  - `create-list`: a task for each item of a Create List of Int nodes, numbered from 1 in the file
+    names and the task parameters, as a local run names them.
+  - `matched-lists`: a Create List of Text nodes through a text encoder, meeting a Create List of
+    seeds at the sampler, so they're matched one to one, the shorter list repeating its last item.
+- `test_folder_images_run_one_task_per_image_as_a_local_run_loads_them`: Load Image (from Folder)
+  tasks in the order ComfyUI lists the folder, named by file name, with a JPEG's EXIF rotation as a
+  local run loads it.
 
 This covers real local bundle execution as well as submission packaging. It does
 not test AWS submission, uploads, scheduling, service-managed queue environments,

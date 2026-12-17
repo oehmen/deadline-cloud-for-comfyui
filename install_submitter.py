@@ -70,6 +70,8 @@ RUNTIME_FILES = (
     Path("LICENSE"),
     Path("NOTICE"),
     Path("README.md"),
+    # The README links to it.
+    Path("docs", "tasks.md"),
     PACKAGE_DIR / "__init__.py",
     PACKAGE_DIR / "bridge.py",
     PACKAGE_DIR / "comfy_cli_job_template.yaml",
@@ -79,6 +81,7 @@ RUNTIME_FILES = (
     PACKAGE_DIR / "model_paths.py",
     PACKAGE_DIR / "routes.py",
     PACKAGE_DIR / "submit.py",
+    PACKAGE_DIR / "tasks.py",
     # The panel that build_panel compiles. ComfyUI loads every script in the web folder, so other
     # JavaScript there, such as from an older build, isn't copied.
     *(WEB_DIR / name for name in PANEL_FILES),

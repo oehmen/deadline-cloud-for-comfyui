@@ -1,9 +1,10 @@
 specificationVersion: 'jobtemplate-2023-09'
 name: ComfyUI Workflow (comfy-cli)
 description: >
-  Runs a ComfyUI workflow headlessly with comfy-cli, as one task that runs every item of the
-  workflow's lists. A job environment starts ComfyUI once per session with comfy launch, loading
-  the models and custom nodes attached to the job, and the task runs the workflow with comfy run.
+  Runs a ComfyUI workflow headlessly with comfy-cli, as a task for each item of its lists. A job
+  environment starts ComfyUI once per session with comfy launch, loading the models and custom
+  nodes attached to the job, so every task in the session reuses the warm server. Each task sets
+  its items in the workflow and runs it with comfy run.
 # Attach Custom Nodes is a BOOL parameter, which needs EXPR.
 extensions: ["EXPR"]
 
@@ -51,7 +52,8 @@ parameterDefinitions:
     groupLabel: Workflow Parameters
   default: "./output"
   description: >
-    Choose the output directory. ComfyUI writes the outputs of Save nodes here.
+    Choose the output directory. ComfyUI writes the outputs of Save nodes here, with each
+    task's items added to each file name prefix.
 
 # Model Parameters
 - name: ModelDirectory
@@ -290,14 +292,94 @@ jobEnvironments:
         BASE_DIR="$COMFYUI_SESSION_DIR/comfyui"
 
         # Path mapping turns InputDir into the folder where the job's input files were attached.
+        # Nothing on the worker writes into InputDir, which can be a studio's shared, read-only
+        # folder, so a job that splits Load Image (from Folder) into tasks reads its inputs from a
+        # folder in the session instead, where each task makes a folder of its own image. So does
+        # a job without InputDir, such as one that attaches no input files.
+        SESSION_INPUT_DIR="$BASE_DIR/input"
         INPUT_DIR="$COMFYUI_INPUT_DIR"
-        if [ -z "$INPUT_DIR" ]; then
-            INPUT_DIR="$BASE_DIR/input"
+        if [ -z "$INPUT_DIR" ] || [ ! -d "$INPUT_DIR" ]; then
+            INPUT_DIR="$SESSION_INPUT_DIR"
+        fi
+        mkdir -p -- "$BASE_DIR/custom_nodes" "$COMFYUI_OUTPUT_DIR" "$SESSION_INPUT_DIR" \
+            2>&1 | diagnostics
+        COMFYUI_SESSION_INPUT_DIR="$SESSION_INPUT_DIR" python - <<'PY' 2>&1 | diagnostics
+        import json
+        import os
+        import re
+        import shutil
+
+        source = os.environ["COMFYUI_INPUT_DIR"]
+        target = os.environ["COMFYUI_SESSION_INPUT_DIR"]
+        try:
+            with open(os.environ["COMFYUI_WORKFLOW_FILE"], encoding="utf-8") as f:
+                workflow = json.load(f)
+        except (OSError, ValueError):
+            workflow = {}
+        nodes = [node for node in workflow.values() if isinstance(node, dict)] if isinstance(workflow, dict) else []
+        # The ComfyUI Submitter marks each Load Image (from Folder) it splits with its images.
+        split = [node for node in nodes if "deadline_files" in (node.get("_meta") or {})]
+
+
+        def place(name):
+            """
+            Puts the file, or the files of the folder, that a node input names in InputDir into
+            the session's folder: a hard link, which ComfyUI sees as the file itself, or else a
+            copy, such as when InputDir is on another drive. ComfyUI follows a symbolic link and
+            refuses a file outside its input directory.
+            """
+            if name.endswith(" [input]"):
+                name = name[: -len(" [input]")]
+            parts = re.split(r"[\\/]", name)
+            if "\n" in name or not all(parts) or "." in parts or ".." in parts or re.match(r"[A-Za-z]:", name):
+                return
+            path = os.path.join(source, *parts)
+            try:
+                if os.path.isfile(path):
+                    files = [path]
+                elif os.path.isdir(path):
+                    files = [
+                        os.path.join(folder, file)
+                        for folder, _, names in os.walk(path)
+                        for file in names
+                    ]
+                else:
+                    return
+            except (OSError, ValueError):
+                return
+            for file in files:
+                real = os.path.realpath(file)
+                try:
+                    # A link that leads outside InputDir, which the job doesn't attach.
+                    if os.path.commonpath([root, real]) != root:
+                        continue
+                except ValueError:
+                    continue
+                copy = os.path.join(target, os.path.relpath(file, source))
+                if os.path.lexists(copy):
+                    continue
+                os.makedirs(os.path.dirname(copy), exist_ok=True)
+                try:
+                    os.link(real, copy)
+                except OSError:
+                    shutil.copy2(real, copy)
+
+
+        if split and source and os.path.isdir(source):
+            root = os.path.realpath(source)
+            # Only the files the workflow names, not all of InputDir, which can be a studio's
+            # whole folder. Each task makes the folder of its own image.
+            for node in nodes:
+                for key, value in (node.get("inputs") or {}).items():
+                    if isinstance(value, str) and not (node in split and key == "folder"):
+                        place(value)
+            open(os.path.join(os.environ["COMFYUI_SESSION_DIR"], "split-folders"), "w").close()
+        PY
+        if [ -e "$COMFYUI_SESSION_DIR/split-folders" ]; then
+            INPUT_DIR="$SESSION_INPUT_DIR"
         fi
         COMFYUI_INPUT_DIR="$INPUT_DIR" \
             python -c 'import os; print("Input directory: " + repr(os.environ["COMFYUI_INPUT_DIR"]))' \
-            2>&1 | diagnostics
-        mkdir -p -- "$BASE_DIR/custom_nodes" "$COMFYUI_OUTPUT_DIR" "$INPUT_DIR" \
             2>&1 | diagnostics
 
         # The attached packs' pip dependencies go into a virtual environment layered on the conda
@@ -637,23 +719,43 @@ steps:
         # The task script stops the workflow after Workflow Timeout. This is a ceiling above that,
         # since a format string timeout needs an OpenJD extension.
         timeout: 86400
+        # A canceled task stops its workflow, so the session's next task doesn't wait behind it.
+        cancelation:
+          mode: NOTIFY_THEN_TERMINATE
+          notifyPeriodInSeconds: 30
     embeddedFiles:
     - name: Run
       filename: run-workflow.py
       type: TEXT
       data: |
+        import atexit
         import json
         import os
         import re
+        import shutil
+        import signal
         import subprocess
         import sys
+        import tempfile
         import urllib.request
 
         PORT = os.environ["COMFYUI_PORT"]
-        # The task's item of each list it runs as tasks, by task parameter. The ComfyUI Submitter
-        # passes them as NAME=NUMBER arguments, read below. A source without one runs whole.
-        ITEMS = {}
+        # The task's value of each list it runs as tasks, by task parameter, such as text=2. The
+        # ComfyUI Submitter passes them as NAME=VALUE arguments, read below. A workflow without
+        # them runs whole.
+        TASK_VALUES = {}
         OUTPUT_DIR = os.environ["COMFYUI_OUTPUT_DIR"]
+        # ComfyUI's input directory when the job splits Load Image (from Folder): the session's
+        # folder that the ComfyUIServer environment made, with the files of InputDir that the
+        # workflow names. The task writes only there, never into InputDir.
+        # COMFYUI_SESSION_INPUT_DIR can name another, for testing.
+        INPUT_DIR = os.environ.get("COMFYUI_SESSION_INPUT_DIR") or os.path.join(
+            os.environ.get("COMFYUI_SESSION_DIR", "."), "comfyui", "input"
+        )
+        # The folders for Load Image (from Folder) that this script makes in it, one per task.
+        TASK_FOLDER_PREFIX = ".deadline-task-"
+        # The most a task's items add to a file name, in UTF-8 bytes, as in the ComfyUI Submitter.
+        MAX_SUFFIX_BYTES = 100
         WORKFLOW_TIMEOUT = int(os.environ["COMFYUI_WORKFLOW_TIMEOUT"])
         SERVER = ["--where", "local", "--host", "127.0.0.1", "--port", PORT]
 
@@ -663,6 +765,14 @@ steps:
             for line in str(text).replace("\r", "\\r").split("\n"):
                 for offset in range(0, max(1, len(line)), 4088):
                     print("comfy: " + line[offset:offset + 4088], file=file, flush=True)
+
+
+        # The task's values or workflow aren't the ones the ComfyUI Submitter makes, such as an edited
+        # job bundle, or a workflow submitted another way.
+        MISMATCH = (
+            "This task's values don't match its workflow. Submit the workflow again from ComfyUI's "
+            "Deadline Cloud panel."
+        )
 
 
         def fail(message):
@@ -676,13 +786,14 @@ steps:
 
 
         for argument in sys.argv[1:]:
-            name, _, number = argument.partition("=")
-            if not (
-                re.fullmatch(r"[A-Za-z0-9_]{1,64}", name, re.ASCII)
-                and re.fullmatch(r"-?[0-9]{1,9}", number, re.ASCII)
+            name, separator, value = argument.partition("=")
+            if (
+                not separator
+                or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,63}", name, re.ASCII)
+                or name in TASK_VALUES
             ):
-                fail(f"The task argument {argument!r} isn't a list name and an item number.")
-            ITEMS[name] = int(number)
+                fail(MISMATCH)
+            TASK_VALUES[name] = value
 
 
         def interrupt():
@@ -761,69 +872,147 @@ steps:
         if not isinstance(workflow, dict) or not workflow:
             fail("comfy run --print-prompt returned no workflow")
 
-        # Select this task's item of each source, which the ComfyUI Submitter marks with _meta keys.
-        # Item 0 runs the source whole.
-        found = set()
+        # Put this task's values in the workflow. The ComfyUI Submitter marks each list it splits with
+        # _meta keys: its task parameter, the parameter's value for each of its items, what file
+        # names show for each, and each item's number when the job leaves some of them out.
+        # What file names show for each list's value in this task, by task parameter.
+        shown = {}
+        # The number, from 1, of each list's item in this task, by task parameter.
+        numbers = {}
+        # Each list's item in this task. The first task has the first item of every list.
+        indices = []
 
 
-        def item(name, count, what):
-            found.add(name)
-            index = ITEMS.get(name, 0)
-            if index < 0 or index > count:
-                fail(f"Item {index} of {name} doesn't exist. {what} has {count} items.")
-            return index
+        # This task's folders, removed when it ends, including when it's canceled.
+        task_folders = []
 
 
-        for node_id, node in workflow.items():
-            class_type = node.get("class_type")
-            inputs = node.get("inputs", {})
-            meta = node.get("_meta") or {}
-            name = meta.get("deadline_item")
-            if class_type == "LoadImageDataSetFromFolder" and name:
-                # Load just the task's image. Load Image has the same first output.
-                files = meta["deadline_files"]
-                index = item(name, len(files), f"The folder of node {node_id}")
-                if index:
-                    # A path in the input directory, which the job maps. Load Image would read an
-                    # absolute path, or one with "..", from elsewhere on the worker.
-                    image = files[index - 1]
-                    parts = re.split(r"[\\/]", image) if isinstance(image, str) else []
-                    # An empty part is a leading, trailing or doubled separator: "/x", "x/" or "//x".
-                    if not parts or not all(parts) or ".." in parts or re.match(r"[A-Za-z]:", image):
-                        fail(f"The folder of node {node_id} names a file outside the input directory.")
-                    node.update(class_type="LoadImage", inputs={"image": image})
-            elif class_type == "CreateList" and name:
-                # The node takes its items from inputs named input0, input1 and so on, in order.
-                # ASCII digits alone, as the submitter counts them: \d also matches other scripts'.
-                items = sorted(
-                    (key for key in inputs if re.fullmatch(r"(inputs\.)?input[0-9]{1,9}", key)),
-                    key=lambda key: int(re.search(r"[0-9]+$", key).group()),
-                )
-                index = item(name, len(items), "A Create List")
-                if index:
-                    chosen = inputs[items[index - 1]]
-                    for key in items:
+        def remove_task_folders():
+            for folder in task_folders:
+                shutil.rmtree(folder, ignore_errors=True)
+
+
+        atexit.register(remove_task_folders)
+
+
+        def canceled(signal_number, frame):
+            """Deadline Cloud asks a canceled task to stop: stop the workflow and clean up."""
+            interrupt()
+            remove_task_folders()
+            print("openjd_fail: The task was canceled.", flush=True)
+            os._exit(1)
+
+
+        signal.signal(signal.SIGTERM, canceled)
+        # Folders that a task killed before it cleaned up left in the session.
+        if os.path.isdir(INPUT_DIR):
+            for name in os.listdir(INPUT_DIR):
+                if name.startswith(TASK_FOLDER_PREFIX):
+                    shutil.rmtree(os.path.join(INPUT_DIR, name), ignore_errors=True)
+
+
+        def task_folder(image):
+            """
+            A new folder in the input directory with only the task's image in it, for Load Image
+            (from Folder) to load as ComfyUI does locally. It's removed when the task ends.
+            """
+            parts = re.split(r"[\\/]", image)
+            # A path in the input directory, which the job maps. An empty part is a leading,
+            # trailing or doubled separator: "/x", "x/" or "//x".
+            if not all(parts) or ".." in parts or re.match(r"[A-Za-z]:", image):
+                fail(MISMATCH)
+            # The session's folder has it when another node names it too, and InputDir has it, which
+            # is only read.
+            sources = [os.path.join(INPUT_DIR, *parts)]
+            if os.environ.get("COMFYUI_INPUT_DIR"):
+                sources.append(os.path.join(os.environ["COMFYUI_INPUT_DIR"], *parts))
+            source = next((path for path in sources if os.path.isfile(path)), None)
+            if source is None:
+                fail(f"This task's image isn't in the job's input files: {image}")
+            try:
+                folder = tempfile.mkdtemp(prefix=TASK_FOLDER_PREFIX, dir=INPUT_DIR)
+            except OSError as e:
+                fail(f"Couldn't make a folder for the task's image in the session: {e}")
+            task_folders.append(folder)
+            target = os.path.join(folder, os.path.basename(source))
+            # A hard link, or else a copy: ComfyUI follows a symbolic link, and refuses a file
+            # outside its input directory.
+            try:
+                os.link(os.path.realpath(source), target)
+            except OSError:
+                shutil.copy2(source, target)
+            return os.path.relpath(folder, INPUT_DIR).replace(os.sep, "/")
+
+
+        try:
+            for node_id, node in list(workflow.items()):
+                meta = node.get("_meta") or {}
+                if "deadline_task" not in meta:
+                    continue
+                name = meta["deadline_task"]
+                # The task's value as the ComfyUI Submitter wrote it, which OpenJD passes as it is.
+                index = meta["deadline_values"].index(TASK_VALUES[name])
+                shown[name] = str(meta["deadline_names"][index])
+                indices.append(index)
+                listed = meta.get("deadline_numbers")
+                numbers[name] = index + 1 if listed is None else int(listed[index])
+                inputs = node["inputs"]
+                if node["class_type"] == "LoadImageDataSetFromFolder":
+                    # Load just the task's image, from a folder that holds only it, so it's loaded
+                    # as a local run loads it.
+                    inputs["folder"] = task_folder(meta["deadline_files"][index])
+                elif node["class_type"] == "CreateList":
+                    # The node takes its items from inputs named input0, input1 and so on, in
+                    # order. ASCII digits alone, as the submitter counts them: \d also matches other
+                    # scripts'.
+                    keys = sorted(
+                        (key for key in inputs if re.fullmatch(r"(inputs\.)?input[0-9]{1,9}", key)),
+                        key=lambda key: int(re.search(r"[0-9]+$", key).group()),
+                    )
+                    chosen = inputs[keys[index]]
+                    for key in keys:
                         del inputs[key]
-                    inputs[items[0]] = chosen
+                    inputs[keys[0]] = chosen
+                else:
+                    raise ValueError(node["class_type"])
+            # A list the task has a value for, but whose node isn't in the workflow, would otherwise
+            # run whole in every task.
+            if shown.keys() != TASK_VALUES.keys():
+                raise ValueError(sorted(TASK_VALUES))
+        except (AttributeError, IndexError, KeyError, TypeError, ValueError):
+            fail(MISMATCH)
 
-        # A list the task selects an item of, but whose node isn't in the workflow, would otherwise run
-        # whole in every task.
-        missing = sorted(name for name, index in ITEMS.items() if index and name not in found)
-        if missing:
-            fail(f"The workflow has no node for {', '.join(missing)}, so it can't select their items.")
+        # A Save node that no list reaches saves once in a local run, so only the first task saves
+        # it, with its own names.
+        first_task = all(index == 0 for index in indices)
+        for node_id in [
+            node_id for node_id, node in workflow.items()
+            if (node.get("_meta") or {}).get("deadline_once") is True
+        ]:
+            if first_task:
+                workflow[node_id]["_meta"]["deadline_named"] = True
+            else:
+                del workflow[node_id]
 
-        # Add the task's items to output file names so tasks don't overwrite each other.
-        chosen_items = {name: value for name, value in ITEMS.items() if value}
-        prefix_suffix = "".join(f"_{name}-{value}" for name, value in chosen_items.items())
-        # File names are at most 255 bytes, so long list names give way to the item numbers alone.
-        if len(prefix_suffix) > 100:
-            prefix_suffix = "_items-" + "-".join(str(value) for value in chosen_items.values())
-            diagnostic(f"Output files end in {prefix_suffix}, for " + ", ".join(chosen_items) + ".")
+        # Add the task's values to output file names, so tasks don't overwrite each other, the way
+        # the ComfyUI Submitter names a local run's outputs.
+        chosen_values = [(name, shown[name]) for name in TASK_VALUES]
+        prefix_suffix = "".join(f"_{name}-{value}" for name, value in chosen_values)
+        # File names can be at most 255 bytes, so items that would add more, such as long or
+        # non-ASCII image names, add their numbers instead.
+        if len(prefix_suffix.encode("utf-8")) > MAX_SUFFIX_BYTES:
+            prefix_suffix = "_items-" + "-".join(str(numbers[name]) for name in TASK_VALUES)
+            print(f"Output files end in {prefix_suffix}, for " + ", ".join(TASK_VALUES) + ".", flush=True)
         # A prefix wired from another node gets them through ComfyUI's Concatenate Text node.
         can_concatenate = None
         for node_id, node in list(workflow.items()):
             inputs = node.get("inputs", {})
             prefix = inputs.get("filename_prefix")
+            if (node.get("_meta") or {}).get("deadline_once") is True:
+                continue
+            if prefix is not None:
+                # So the Deadline Cloud extension, on a worker that has it, doesn't name them again.
+                node.setdefault("_meta", {})["deadline_named"] = True
             if isinstance(prefix, str):
                 inputs["filename_prefix"] = prefix + prefix_suffix
             elif isinstance(prefix, list) and prefix_suffix:
@@ -832,7 +1021,7 @@ steps:
                 if not can_concatenate:
                     fail(
                         "A Save node's file name prefix is wired from another node, which needs ComfyUI "
-                        "0.3.35 or later on the worker to add the task's items to it."
+                        "0.3.35 or later on the worker to add the task's values to it."
                     )
                 concatenate = f"deadline_prefix_{node_id}"
                 workflow[concatenate] = {
@@ -841,11 +1030,11 @@ steps:
                 }
                 inputs["filename_prefix"] = [concatenate, 0]
 
-        task_workflow = os.path.abspath(f"workflow{prefix_suffix}_api.json")
+        task_workflow = os.path.abspath("workflow_task_api.json")
         with open(task_workflow, "w", encoding="utf-8") as f:
             json.dump(workflow, f, indent=2)
 
-        label = ", ".join(f"{name} {value}" for name, value in chosen_items.items()) or "the workflow"
+        label = ", ".join(f"{name}={value}" for name, value in chosen_values) or "the workflow"
         print(f"openjd_status: Running the workflow with {label}", flush=True)
         before = {os.path.join(root, name) for root, _, names in os.walk(OUTPUT_DIR) for name in names}
         # The timeout is how long comfy run waits without hearing from ComfyUI. Its default of 120

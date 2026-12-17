@@ -58,3 +58,19 @@ def test_mock_loader_requires_a_file(mock_nodes):
     nodes, checkpoint = mock_nodes
     with pytest.raises(FileNotFoundError):
         nodes.DeadlineTestModelLoader().load(checkpoint.name)
+
+
+def test_value_colors_tell_every_value_apart(mock_nodes):
+    nodes, _ = mock_nodes
+    model = (17, 34, 51)
+    colors = {
+        nodes.value_color(model, seed, cfg, text)
+        for seed in (1, 2, 2**64 - 1)
+        for cfg in (5.0, 6.5)
+        for text in ("a red car, studio", "a red car, rain")
+    }
+    assert len(colors) == 12
+    assert nodes.value_color((0, 0, 0), 1, 5.0, "") != nodes.value_color(model, 1, 5.0, "")
+    # A cfg of 5 renders as 5.0 does, as in KSampler.
+    assert nodes.value_color(model, 1, 5, "x") == nodes.value_color(model, 1, 5.0, "x")
+    assert all(0 <= channel <= 255 for color in colors for channel in color)

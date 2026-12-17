@@ -16,6 +16,7 @@ from pathlib import Path
 from bundle_checks import check_bundle, find_submission
 from conftest import (
     FARM_ID,
+    FARM_REGION,
     QUEUE_ID,
     ComfyUI,
     load_workflow,
@@ -102,6 +103,7 @@ def test_panel_submit(
     submission = find_submission(comfy.submitted, JOB_NAME)
     expect(submitted).to_contain_text(submission.job_id)
     assert submission.request["farmId"] == FARM_ID
+    assert submission.request["region"] == FARM_REGION
     assert submission.request["queueId"] == QUEUE_ID
     # The server always has the library check that the job's input paths exist.
     assert submission.request["settings"] == {

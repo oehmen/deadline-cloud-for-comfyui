@@ -16,8 +16,9 @@ queue and fleets.
 
 1. The extension converts the open workflow to API format, the same as
    **Workflow > Export (API)**.
-2. It creates a [job bundle](#the-job-bundle) with a copy of the job template, the workflow, and
-   the models and custom node packs it attaches.
+2. It creates a [job bundle](#the-job-bundle) with a copy of the job template, with a task
+   parameter for each of the workflow's [lists](#workflows-with-lists), the workflow, and the
+   models and custom node packs it attaches.
 3. It submits the job bundle with the Deadline Cloud library, with the job's
    [parameters](#job-parameters) filled in. The library uploads the [attachments](attachments.md)
    and creates the job.
@@ -35,9 +36,14 @@ your studio's own version instead, see [Custom job templates](configuration.md#c
 
 - Its job environment, `ComfyUIServer`, starts ComfyUI in the background with `comfy launch`, once
   for each session, with the attached models, custom nodes and input files. It installs the
-  attached custom node packs' requirements first.
-- Its step, `RunWorkflow`, runs the workflow with `comfy run` as one task, and checks that the
-  workflow saved at least one file in the **Output Directory**.
+  attached custom node packs' requirements first. ComfyUI reads the input files from the
+  **Input Directory**. A job that splits a [Load Image (from Folder)](tasks.md) into tasks reads
+  them from a folder in the session instead, with a hard link to, or a copy of, each input file
+  the workflow names, so the job never writes into the input folder, even when it's on shared
+  storage.
+- Its step, `RunWorkflow`, runs the workflow with `comfy run`, in one task, or in a task for each
+  item of its [lists](#workflows-with-lists). Each task checks that the workflow saved at least
+  one file in the **Output Directory**.
 
 ## Workers
 
@@ -105,9 +111,20 @@ large model can take minutes without any. Raise it for long video workflows.
 
 ## Workflows with lists
 
-A workflow runs as one task, as it does when you run it in ComfyUI. Every item of its lists, such
-as the items wired into a **Create List** or the images in a **Load Image (from Folder)** folder,
-runs in that task.
+When a workflow has lists, such as the items wired into a **Create List** or the images in a
+**Load Image (from Folder)** folder, each item runs as its own task in the job's `RunWorkflow`
+step, and tasks run in parallel on as many workers as the queue's fleets provide. Locally, **Run**
+renders every item, as ComfyUI does with any list.
+
+- Lists that meet are matched one to one, first with first, as ComfyUI matches them locally, and
+  a shorter list repeats its last item.
+- Each task adds its items to every Save node's file name prefix, so tasks don't overwrite each
+  other: `ComfyUI_text-1_00001_.png`. A local **Run** uses the same names.
+- A job has up to 16 lists and 10,000 tasks.
+- When the lists can't be split into tasks that render what a local **Run** does, such as lists in
+  branches that never meet, the job runs them in one task, and the panel warns about it.
+
+See [Run lists as tasks](tasks.md) for examples, output file names and troubleshooting.
 
 ## Host requirements
 
@@ -153,7 +170,7 @@ and Comfy Desktop keeps it in its own location. The bundle's folder is named
 
 | File | Contents |
 |---|---|
-| `template.yaml` | The job template, with the description and host requirements you set |
+| `template.yaml` | The job template, with the description and host requirements you set, and a task parameter for each of the workflow's [lists](#workflows-with-lists) |
 | `<workflow name>_api.json` | The workflow in API format |
 | `asset_references.yaml` | The files the job attaches |
 | `local_models/` | Staged models, when the template cannot map their original folders |

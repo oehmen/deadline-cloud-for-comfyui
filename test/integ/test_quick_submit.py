@@ -13,7 +13,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from bundle_checks import check_bundle, find_submission
-from conftest import FARM_ID, QUEUE_ID, ComfyUI, open_popover
+from conftest import FARM_ID, FARM_REGION, QUEUE_ID, ComfyUI, open_popover
 from local_job import check_rendered_job
 from playwright.sync_api import Page, expect
 
@@ -32,6 +32,7 @@ def test_quick_submit(page: Page, comfy: ComfyUI, golden_image: Path, tmp_path: 
     expect(row).to_have_text(f"Submitted {JOB_NAME} as {submission.job_id}")
     expect(row.get_by_role("button", name="Copy job ID")).to_be_visible()
     assert submission.request["farmId"] == FARM_ID
+    assert submission.request["region"] == FARM_REGION
     assert submission.request["queueId"] == QUEUE_ID
     check_bundle(submission, comfy)
     check_rendered_job(submission, comfy, golden_image, tmp_path / "worker")

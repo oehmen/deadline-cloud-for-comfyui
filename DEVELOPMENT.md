@@ -20,13 +20,15 @@ npm ci
 |---|---|
 | `__init__.py` | The source custom-node entry point. A source installation imports it from `custom_nodes/`; the packaged installer imports its owned payload through the loader below. |
 | `installer/comfyui_loader.py` | The small registration installed in ComfyUI's `custom_nodes/`. It reads the pointer to the payload owned by the installation prefix. |
-| `install_submitter.py` | The setup script for users. It's tested in `test/unit/test_install_submitter.py`. |
+| `install_submitter.py` | The setup script for users. It's tested in `test/unit/test_install_submitter.py`. It copies only the files in its `RUNTIME_FILES` and `PANEL_FILES`, so a module added to the package has to be added there too, which a unit test checks. |
+| `docs/tasks.md` | The customer page for lists that run as tasks, which the README links to. `install_submitter.py` copies it. |
 | `src/deadline/comfyui_submitter/submit.py` | Helpers for the job bundle, its parameters and validating the request. They don't import ComfyUI, so they're unit tested. |
-| `src/deadline/comfyui_submitter/routes.py` | The `/deadline/...` routes on the ComfyUI server: `plan`, `cloud/<command>`, `bundle`, `jobs`, `jobs/confirm`, `jobs/cancel` and `choose`. |
+| `src/deadline/comfyui_submitter/tasks.py` | Plans how a workflow's lists run as tasks: core Create List and Load Image (from Folder). It works out the task parameters and their combination, their names (the field each list connects to) and the file name suffixes, the limits, the Save nodes that only the first task saves, the one-task fallback, and the panel's messages: `OVER_THE_LIMITS`, `ONE_TASK_WARNING` and `TEMPLATE_WARNING`. It marks the workflow with `deadline_*` `_meta` keys for the job template's task script, and names a local run's outputs with core Create List nodes. It doesn't import ComfyUI. |
+| `src/deadline/comfyui_submitter/routes.py` | The `/deadline/...` routes on the ComfyUI server: `plan`, `cloud/<command>`, `bundle`, `jobs`, `jobs/confirm`, `jobs/cancel` and `choose`. It also registers the prompt handler that adds each run's items to a local **Run**'s file names. |
 | `src/deadline/comfyui_submitter/bridge.py` | Calls `deadline.client.api` for the routes. It runs in the Deadline Cloud CLI's Python (`python -I bridge.py <command>`), or, in an installer's installation, in ComfyUI's Python with the extension's `dependencies` folder (`python -I -S bridge.py --dependencies <folder> <command>`). It speaks JSON lines, so it only imports the standard library and `deadline`. |
 | `frontend/src/extensions/deadline-cloud/` | The frontend extension's TypeScript. `deadline_submit.ts` registers the commands, the action bar button and the sidebar tab; `deadline_ui.ts` is the panel and the quick submit popover, in plain DOM with ComfyUI's theme variables. The folder mirrors where ComfyUI serves the extension. Imports such as `../../scripts/app.js` load ComfyUI's runtime modules; their ambient types are declared in `frontend/src/comfy_app.d.ts` and `frontend/src/comfy_api.d.ts`. |
 | `src/deadline/comfyui_submitter/web/` | The compiled JavaScript that ComfyUI serves, built from `frontend/`. It isn't committed. |
-| `src/deadline/comfyui_submitter/comfy_cli_job_template.yaml` | The job template. Each submission copies it into a new job bundle in `deadline_submissions/` in ComfyUI's user directory, with the workflow, the models and custom nodes it attaches and the list of input files. See [The job bundle](docs/job-reference.md#the-job-bundle). |
+| `src/deadline/comfyui_submitter/comfy_cli_job_template.yaml` | The job template. Each submission copies it into a new job bundle in `deadline_submissions/` in ComfyUI's user directory, with the workflow, the models and custom nodes it attaches and the list of input files, and with a task parameter for each list that `tasks.py` splits. See [The job bundle](docs/job-reference.md#the-job-bundle). Its `RunWorkflow` task script reads each task's values (the `TASK_VALUES = {}` line marks it), keeps only the task's item of each Create List, loads each Load Image (from Folder) from a folder that holds only the task's image, adds the values to the Save nodes' file name prefixes, lets only the first task save a Save node that no list reaches, and stops the workflow when the task is canceled. Its server environment starts ComfyUI with **Input Directory** as its input folder, or, for a job that splits a Load Image (from Folder) or whose **Input Directory** isn't on the worker, with a session-local one, `<session>/comfyui/input`, that holds a hard link to, or a copy of, each input file the workflow names, so a job only reads the input folder; the folder that holds a Load Image (from Folder) task's image is made there. |
 | `installer/` | The InstallBuilder project for the standalone Linux, Windows and macOS installers that developers build and test, with its images and icons. |
 | `install_builder/` | The InstallBuilder component that keeps the extension and dependencies under the installation prefix and registers the loader in the selected ComfyUI folder. The standalone installers and the Deadline Cloud submitter installer, which customers use, both include it. |
 | `scripts/` | The installer build: `build_installer_cli.py` and `build_installer.py` run it, `deps_bundle.py` builds the dependency bundle, and `find_installbuilder.py` finds InstallBuilder. |
@@ -125,8 +127,17 @@ a running ComfyUI, so test them by hand:
    have it. Check that the job log lists it under `Attached custom nodes` and that the job
    succeeds. Then remove the pack with its **✕** under **Advanced settings > Attachments**, submit
    again, and check that the job fails on the missing node.
-6. Wire three prompts into a **Create List** that feeds a text-to-image workflow's prompt. Check
-   that the job runs as one task with all three prompts.
+6. Wire three prompts into a **Create List** that feeds a text-to-image workflow's prompt. Click
+   **Run**, and check that ComfyUI saves three images with the item in each file name, from
+   `ComfyUI_text-1_00001_.png` to `ComfyUI_text-3_00001_.png`. Submit, and check that the job's
+   `RunWorkflow` step has three tasks, one for each prompt, with parameters such as `text=1`, and
+   that the downloaded outputs have the same file names as the local ones.
+7. Put three images in a folder in ComfyUI's input directory, and load it with
+   **Load Image (from Folder)** in an image-to-image workflow. Click **Run**, and check that each
+   file name has its image's name, such as `ComfyUI_image-shoe_00001_.png`. Submit, and check that
+   the job has a task for each image, with parameters such as `image=shoe`, that nothing was added
+   to the input folder, and that the downloaded outputs have the same file names as the local
+   ones.
 
 To exercise the routes without the frontend:
 
@@ -145,9 +156,9 @@ echo '{}' | /path/to/deadline-cli-python -I src/deadline/comfyui_submitter/bridg
 ## Integration tests
 
 The integration tests in `test/integ` submit a mock image workflow from the panel and the quick
-submit popover in a real ComfyUI, with the Deadline Cloud tools faked, then run each captured job
-bundle locally with OpenJD. For setup, commands and what they check, see
-[Local integration tests](test/integ/README.md).
+submit popover, and workflows with lists, in a real ComfyUI, with the Deadline Cloud tools faked,
+then run each captured job bundle locally with OpenJD. For setup, commands and what they check,
+see [Local integration tests](test/integ/README.md).
 
 Arguments after `hatch run test` replace the default test path, so name it when you pass any, as
 in `hatch run test test/unit -k contract`.
