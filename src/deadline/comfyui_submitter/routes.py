@@ -12,15 +12,17 @@ import asyncio
 import ipaddress
 import json
 import logging
+import os
 import platform
 import re
 import secrets
 import shutil
+import stat
 import sys
 import threading
 import time
 import uuid
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -46,6 +48,7 @@ from .model_paths import attach_model_paths
 from .submit import (
     DEFAULT_WORKFLOW_NAME,
     PICKER_KINDS,
+    BundleExistsError,
     SubmitError,
     check_cli_version,
     check_job_settings,
@@ -53,6 +56,7 @@ from .submit import (
     comfy_spec,
     create_job_bundle,
     host_requirements,
+    is_job_bundle_dir,
     job_description,
     load_config,
     local_node_packs,
@@ -64,6 +68,7 @@ from .submit import (
     resolve_conda_channels,
     resolve_deadline_cli,
     resolve_job_template,
+    sanitize_bundle_name,
     template_defines_parameter,
     template_host_requirements,
     validate_api_workflow,
@@ -1283,10 +1288,15 @@ async def _build_bundle(
     template: Path,
     config: dict[str, Any],
     submission: bool = True,
+    destination: tuple[Path, str] | None = None,
+    before_create: Callable[[], None] | None = None,
 ) -> _Bundle:
     """
     Creates the job bundle from the panel's values. A bundle for a submission is marked, to delete
-    when the submission is done. Raises SubmitError.
+    when the submission is done. A saved bundle goes to destination, a folder the artist chose and
+    the new bundle's name in it, instead of ComfyUI's submissions folder. before_create runs, off the
+    event loop, once every check has passed and just before the bundle's folder is made, such as to
+    move aside the bundle that this one replaces. Raises SubmitError.
     """
     parameters = _string_map(body.get("parameters"), "parameters")
     assets = _attachments(body.get("attachments"))
@@ -1301,11 +1311,13 @@ async def _build_bundle(
     prepared = await asyncio.to_thread(_prepare, body, workflow, template, config, assets)
     tasks = prepared.tasks
     defined = {parameter.get("name") for parameter in definitions if isinstance(parameter, dict)}
+    if before_create is not None:
+        await asyncio.to_thread(before_create)
     bundle_dir, workflow_path = create_job_bundle(
         template,
         tasks.workflow,
         _workflow_name(body),
-        _submissions_dir(),
+        destination[0] if destination else _submissions_dir(),
         requirements=requirements,
         description=description,
         edit=(
@@ -1313,6 +1325,7 @@ async def _build_bundle(
             if tasks.parameters
             else None
         ),
+        folder=destination[1] if destination else None,
     )
     # Marked before the models are staged, so a bundle left by a crash while copying them is
     # still deleted.
@@ -1362,11 +1375,96 @@ async def _build_bundle(
     return _Bundle(bundle_dir, workflow_path, values, prepared.warnings)
 
 
+def _bundle_destination(body: dict[str, Any], settings: dict[str, Any]) -> tuple[Path, str]:
+    """
+    Where a saved bundle goes, as in the Deadline Cloud library's Save bundle as: the folder the
+    artist chose and the bundle's name in it, which starts as the job's name. Raises SubmitError.
+    """
+    directory = body.get("directory")
+    if not isinstance(directory, str) or not directory.strip():
+        raise SubmitError("Choose where to save the bundle.")
+    location = Path(os.path.expanduser(directory.strip()))
+    # A relative path would be relative to wherever ComfyUI was started.
+    if not location.is_absolute():
+        raise SubmitError(f"The location has to be an absolute path:\n{location}")
+    if not location.is_dir():
+        raise SubmitError(f"The location does not exist or is not a directory:\n{location}")
+    name = body.get("bundleName")
+    if name is None:
+        name = settings.get("name") or _workflow_name(body)
+    if not isinstance(name, str):
+        raise SubmitError("bundleName must be text.")
+    try:
+        return location, sanitize_bundle_name(name)
+    except ValueError:
+        raise SubmitError(
+            f"The bundle name {name!r} is not valid. Choose a name that isn't empty and doesn't "
+            "contain path separators or '..'."
+        ) from None
+
+
+def _remove_saved_bundle(bundle_dir: Path) -> bool:
+    """
+    Deletes a saved bundle's folder, such as the one a new bundle replaced. A read-only file in it,
+    which a copied read-only model is, would stop the deletion, so the modes in it are changed.
+    A link is only unlinked, and never changed through. Returns whether the folder is gone.
+    """
+
+    root = str(bundle_dir)
+
+    def clear(function: Callable[[str], Any], path: str, _error: object) -> None:
+        if os.path.islink(path):
+            return
+        try:
+            # On Linux and macOS a read-only folder stops its files being deleted. Only the
+            # bundle's own folders are changed, not the folder the artist chose.
+            parent = os.path.dirname(path)
+            if parent == root or parent.startswith(root + os.sep):
+                os.chmod(parent, stat.S_IRWXU)
+            os.chmod(path, stat.S_IRWXU)
+            function(path)
+        except OSError:
+            pass
+
+    shutil.rmtree(bundle_dir, onexc=clear)
+    return not bundle_dir.exists()
+
+
+def _discard_unfinished_bundle(bundle_dir: Path, replaced: Path | None, made_here: bool) -> str:
+    """
+    Deletes what a failed save made of its bundle, and puts back the bundle it replaced. Returns
+    what it couldn't undo, for the artist, or an empty string. Only a folder this save made is
+    deleted: until the earlier bundle is moved aside, the folder is that bundle.
+    """
+    notes = []
+    present = bundle_dir.exists() or bundle_dir.is_symlink()
+    if made_here and present and not _remove_saved_bundle(bundle_dir):
+        notes.append(f"The unfinished bundle couldn't be fully deleted from {bundle_dir}.")
+    if replaced is not None:
+        try:
+            os.replace(replaced, bundle_dir)
+        except OSError:
+            logger.warning(
+                "Couldn't put back the job bundle %s, which is now %s",
+                _log_value(bundle_dir),
+                _log_value(replaced),
+            )
+            notes.append(f"The earlier bundle is kept in {replaced}.")
+    return " ".join(notes)
+
+
+# Saves one bundle at a time. A bundle is made in its place, so two saves of one name would find
+# each other's half-made folder, and the second one's cleanup would delete the first's bundle.
+_bundle_save_lock = asyncio.Lock()
+
+
 @PromptServer.instance.routes.post("/deadline/bundle")
 async def save_bundle(request: web.Request) -> web.Response:
     """
-    Creates the job bundle and saves its parameter values, to submit later with `deadline bundle
-    submit`.
+    Creates the job bundle in the folder the artist chose, and saves its parameter values, to
+    submit later with `deadline bundle submit`. Like the Deadline Cloud library's Save bundle as,
+    it only ever replaces a job bundle, and only when the request says overwrite. A bundle that
+    already exists is answered with 409.
     """
     checked = await _read_request(request)
     if isinstance(checked, web.Response):
@@ -1375,23 +1473,86 @@ async def save_bundle(request: web.Request) -> web.Response:
     try:
         settings = _string_map(body.get("settings"), "settings")
         check_job_settings(settings)
-        # A saved bundle is kept: it's submitted later, from this folder.
-        bundle = await _build_bundle(body, workflow, template, load_config(), submission=False)
+        overwrite = body.get("overwrite", False)
+        if not isinstance(overwrite, bool):
+            raise SubmitError("overwrite must be true or false.")
+        location, folder = _bundle_destination(body, settings)
+        bundle_dir = location / folder
+        async with _bundle_save_lock:
+            exists = bundle_dir.exists() or bundle_dir.is_symlink()
+            if exists:
+                # Never anything but a job bundle, so a name that matches a project folder can't
+                # destroy it.
+                if bundle_dir.is_symlink() or not is_job_bundle_dir(bundle_dir):
+                    raise SubmitError(
+                        f"A file or folder that is not a job bundle already exists at:\n"
+                        f"{bundle_dir}\n\nChoose a different name or location."
+                    )
+                if not overwrite:
+                    return _error(409, f"Bundle '{folder}' already exists at:\n{bundle_dir}")
+            replaced: Path | None = None
+
+            def set_aside() -> None:
+                # Kept aside until the new bundle is done, so a failure doesn't destroy a good one.
+                # Only once every check has passed, so a mistake in the request moves nothing.
+                nonlocal replaced
+                if exists:
+                    aside = location / f".{folder}.replaced-{uuid.uuid4().hex[:8]}"
+                    bundle_dir.rename(aside)
+                    replaced = aside
+
+            try:
+                # A saved bundle is kept: it's submitted later, from this folder. It holds absolute
+                # paths into itself, so it's made in its place, not moved there.
+                bundle = await _build_bundle(
+                    body,
+                    workflow,
+                    template,
+                    load_config(),
+                    submission=False,
+                    destination=(location, folder),
+                    before_create=set_aside,
+                )
+                values: list[dict[str, Any]] = [
+                    {"name": key, "value": str(value)} for key, value in bundle.values.items()
+                ]
+                # The library passes these to CreateJob as they are, so the numbers stay numbers.
+                values.extend(
+                    {"name": f"deadline:{key}", "value": settings[key]}
+                    for key in SAVED_JOB_SETTINGS
+                    if settings.get(key) not in (None, "")
+                )
+                write_private_text(
+                    bundle.bundle_dir / "parameter_values.yaml",
+                    yaml.safe_dump({"parameterValues": values}, sort_keys=False),
+                )
+            except BundleExistsError as e:
+                # Something else made the folder after the check. It isn't this request's to
+                # delete.
+                kept = f" The earlier bundle is kept in {replaced}." if replaced else ""
+                raise SubmitError(f"{e}{kept}") from e
+            except (SubmitError, OSError) as e:
+                # With nothing moved aside, a bundle that's there is the earlier one.
+                made_here = not exists or replaced is not None
+                notes = await asyncio.to_thread(
+                    _discard_unfinished_bundle, bundle_dir, replaced, made_here
+                )
+                if notes:
+                    raise SubmitError(f"{e} {notes}") from e
+                raise
+            except BaseException:
+                made_here = not exists or replaced is not None
+                await asyncio.to_thread(_discard_unfinished_bundle, bundle_dir, replaced, made_here)
+                raise
+            if replaced is not None and not await asyncio.to_thread(_remove_saved_bundle, replaced):
+                bundle.warnings.append(
+                    f"The earlier bundle couldn't be fully deleted. What's left is in {replaced}."
+                )
     except SubmitError as e:
         return _error(400, str(e))
-    values: list[dict[str, Any]] = [
-        {"name": key, "value": str(value)} for key, value in bundle.values.items()
-    ]
-    # The library passes these to CreateJob as they are, so the numbers stay numbers.
-    values.extend(
-        {"name": f"deadline:{key}", "value": settings[key]}
-        for key in SAVED_JOB_SETTINGS
-        if settings.get(key) not in (None, "")
-    )
-    write_private_text(
-        bundle.bundle_dir / "parameter_values.yaml",
-        yaml.safe_dump({"parameterValues": values}, sort_keys=False),
-    )
+    except OSError as e:
+        # A folder that can't be written to, a name that's too long, a file in use.
+        return _error(500, str(e))
     return web.json_response({"job_bundle": str(bundle.bundle_dir), "warnings": bundle.warnings})
 
 

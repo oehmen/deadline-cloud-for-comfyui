@@ -181,5 +181,6 @@ until the bundle is submitted.
 
 The bundle is deleted once its job is created, or when you cancel. A failed submission's bundle is
 kept, so you can look into it, and deleted once it's a day old, the next time ComfyUI starts or you
-submit. For who can read a bundle, see
-[Job bundles and the config file](security.md#job-bundles-and-the-config-file).
+submit. A bundle saved with [Save bundle as](panel.md#save-bundle-as) is kept in the folder you
+chose, under the name you gave it, and holds the same files plus `parameter_values.yaml`. For who
+can read a bundle, see [Job bundles and the config file](security.md#job-bundles-and-the-config-file).

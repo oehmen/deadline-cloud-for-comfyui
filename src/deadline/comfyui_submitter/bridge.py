@@ -86,8 +86,16 @@ def status(request: dict[str, Any]) -> dict[str, Any]:
     def setting(name: str) -> str:
         return config_file.get_setting(name, config=config)
 
+    # Where the library's Save bundle as dialog starts: the configured folder, else the home folder.
+    # Only a convenience, so a library without the setting must not fail the account check.
+    try:
+        bundle_directory = setting("settings.job_bundle_default_directory")
+    except Exception:  # noqa: BLE001 - the setting is missing from an older library
+        bundle_directory = ""
+
     return {
         "profile": setting("defaults.aws_profile_name"),
+        "jobBundleDefaultDirectory": os.path.expanduser(bundle_directory or "~"),
         "farmId": setting("defaults.farm_id"),
         "queueId": setting("defaults.queue_id"),
         "storageProfileId": setting("settings.storage_profile_id"),

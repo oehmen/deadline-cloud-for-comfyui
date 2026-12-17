@@ -18,7 +18,16 @@ export const api = {
   async fetchApi(path, init) {
     const body = JSON.parse(init.body);
     api.calls.push({ path, body });
-    const result = await api.handlers[path](body);
+    let result;
+    try {
+      result = await api.handlers[path](body);
+    } catch (error) {
+      // A route's refusal, such as 409, comes back as a response. Any other error is a network one.
+      if (error.status) {
+        return { ok: false, status: error.status, json: async () => ({ error: error.message }) };
+      }
+      throw error;
+    }
     return { ok: true, status: 200, json: async () => result };
   },
 };

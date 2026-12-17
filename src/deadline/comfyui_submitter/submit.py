@@ -51,6 +51,10 @@ class SubmitError(Exception):
     """An error whose message is shown to the artist in ComfyUI."""
 
 
+class BundleExistsError(SubmitError):
+    """The folder for a job bundle was already there, so it isn't the request's to delete."""
+
+
 def resolve_job_template() -> Path:
     override = os.environ.get(TEMPLATE_ENV_VAR)
     if override:
@@ -716,6 +720,37 @@ def safe_name(name: str) -> str:
     return stem[:100] or "workflow"
 
 
+# The characters a bundle's folder name can't have. As in the Deadline Cloud library's own Save
+# bundle as (deadline.client.job_bundle._repository.sanitize_bundle_name), which is private and
+# runs in the bridge's Python, not ComfyUI's.
+_WINDOWS_UNSAFE_CHARS = re.compile(r'[\\/:*?"<>|\x00-\x1f\x7f]+')
+_POSIX_UNSAFE_CHARS = re.compile(r"[/\x00-\x1f\x7f]+")
+
+
+def sanitize_bundle_name(name: str, platform: str = sys.platform) -> str:
+    """
+    The name for a saved bundle's folder: the name with only the characters its system can't have
+    replaced, so it stays as close to what the artist typed as possible. Raises ValueError for a
+    name that is empty, only replaced characters, or a path traversal.
+    """
+    pattern = _WINDOWS_UNSAFE_CHARS if platform == "win32" else _POSIX_UNSAFE_CHARS
+    sanitized = pattern.sub("_", name)
+    if (
+        not sanitized.strip("_")
+        or sanitized in (".", "..")
+        or ".." in re.split(r"[/\\]", sanitized)
+    ):
+        raise ValueError("Bundle name is empty or unsafe after sanitization")
+    return sanitized
+
+
+def is_job_bundle_dir(path: Path) -> bool:
+    """Whether the folder has a job template, as the library's loader checks."""
+    return path.is_dir() and any(
+        (path / f"template{suffix}").is_file() for suffix in (".yaml", ".json")
+    )
+
+
 def get_safe_path(user_input: str, base_dir: Path | str) -> Path:
     """
     user_input resolved against base_dir. Raises ValueError when the resolved path would fall
@@ -726,7 +761,9 @@ def get_safe_path(user_input: str, base_dir: Path | str) -> Path:
     """
     base = os.path.realpath(base_dir)
     target = os.path.realpath(os.path.join(base, user_input))
-    if not target.startswith(base + os.sep):
+    # A root such as C:\ or / already ends in a separator.
+    prefix = base if base.endswith(os.sep) else base + os.sep
+    if target == base or not target.startswith(prefix):
         raise ValueError("Access Denied: Path injection attempt detected.")
     return Path(target)
 
@@ -998,6 +1035,7 @@ def create_job_bundle(
     requirements: dict[str, Any] | None = None,
     description: str | None = None,
     edit: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+    folder: str | None = None,
 ) -> tuple[Path, Path]:
     """
     Creates <dest_dir>/<timestamp>_<name>/ with the job template and the API-format workflow, and
@@ -1005,6 +1043,9 @@ def create_job_bundle(
     and the job attachments upload. The template is copied as it is, unless edit changes it, such
     as with the workflow's task parameters, or the artist changed its host requirements or
     description.
+
+    With folder, the bundle is <dest_dir>/<folder>/ instead, in a dest_dir that the artist chose. It
+    has to exist already, and keeps its own permissions. Only the bundle's folder is private.
     """
     suffix = ".json" if template.suffix.lower() == ".json" else ".yaml"
     text = None
@@ -1027,7 +1068,7 @@ def create_job_bundle(
         )
     now = now or datetime.now(UTC)
     stem = safe_name(name)
-    leaf = f"{now.strftime('%Y%m%dT%H%M%S%fZ')}_{stem}"
+    leaf = folder or f"{now.strftime('%Y%m%dT%H%M%S%fZ')}_{stem}"
     # The name comes from the request. safe_name strips traversal, and get_safe_path checks again
     # that the bundle and workflow file land inside dest_dir.
     try:
@@ -1035,9 +1076,14 @@ def create_job_bundle(
     except ValueError as e:
         raise SubmitError(str(e)) from e
     # Everything in the bundle, such as linked models, is only reachable through these
-    # directories, whatever its own permissions.
-    make_private_dir(dest_dir)
-    bundle_dir.mkdir(mode=PRIVATE_DIR_MODE)
+    # directories, whatever its own permissions. A folder the artist chose isn't ours to restrict.
+    if folder is None:
+        make_private_dir(dest_dir)
+    try:
+        bundle_dir.mkdir(mode=PRIVATE_DIR_MODE)
+    except FileExistsError as e:
+        # Not ours to clean up: whoever made it may be using it.
+        raise BundleExistsError(f"A file or folder already exists at {bundle_dir}.") from e
     os.chmod(bundle_dir, PRIVATE_DIR_MODE)
     if text is None:
         text = template.read_text(encoding="utf-8")

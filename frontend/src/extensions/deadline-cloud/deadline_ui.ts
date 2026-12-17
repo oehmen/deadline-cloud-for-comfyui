@@ -15,6 +15,8 @@ interface Account {
   queueId?: string;
   storageProfileId?: string;
   jobAttachmentsFileSystem?: string;
+  // Where Save bundle as starts: the Deadline Cloud config's job bundle folder, or the home folder.
+  jobBundleDefaultDirectory?: string;
 }
 
 interface Farm {
@@ -139,6 +141,21 @@ interface Submission {
 interface Submitted {
   name: string;
   jobId: string;
+}
+
+// The folder of the job bundle that Save bundle as made, which the panel shows until the next save
+// or submit.
+interface SavedBundle {
+  path: string;
+}
+
+// Save bundle as's name and location, as the Deadline Cloud library's dialog asks for them. exists
+// is set once the server says a job bundle with that name is already there, and asks whether to
+// overwrite it.
+interface BundleForm {
+  name: string;
+  location: string;
+  exists: boolean;
 }
 
 // The deadline.* events the routes send over ComfyUI's websocket.
@@ -350,6 +367,11 @@ interface State {
   submission: Submission | null;
   // Kept in memory only, so a reload clears it.
   submitted: Submitted | null;
+  // Save bundle as's name and location while it asks for them, whether it's creating a bundle, and
+  // the one it last saved. Also in memory only.
+  bundleForm: BundleForm | null;
+  savingBundle: boolean;
+  savedBundle: SavedBundle | null;
 }
 
 const state: State = {
@@ -376,6 +398,9 @@ const state: State = {
   openFolders: new Set(),
   submission: null,
   submitted: null,
+  bundleForm: null,
+  savingBundle: false,
+  savedBundle: null,
 };
 
 type SectionName =
@@ -838,6 +863,10 @@ export function workflowLoaded() {
   state.planTab = null;
   state.planning = false;
   state.planError = null;
+  // Save bundle as's name and folder were for the previous workflow. A save still running isn't
+  // cut short: it has its own request.
+  state.bundleForm = null;
+  state.savedBundle = null;
   if (views.size) {
     refresh();
     planTimer = setTimeout(() => loadPlan());
@@ -1271,6 +1300,8 @@ export async function submit() {
   state.submission = { id, starting: true, message: CREATING_MESSAGE };
   // A submit that fails or is canceled leaves no row for the job before.
   state.submitted = null;
+  state.savedBundle = null;
+  state.bundleForm = null;
   refresh("submit");
   let body: WorkflowBody | null = null;
   try {
@@ -1319,6 +1350,89 @@ export async function submit() {
     }
     toast("error", messageOf(error), 10000);
   }
+  refresh("submit");
+}
+
+// Whether Save bundle as can run. It needs the workflow read and its fields valid, but not an
+// account, a farm or a queue: the bundle is submitted later, wherever it's logged in.
+export function canSaveBundle(): boolean {
+  return (
+    state.plan !== null &&
+    !state.planning &&
+    !state.planError &&
+    !state.submission &&
+    !state.savingBundle &&
+    !fieldError()
+  );
+}
+
+// Asks for the bundle's name and location, as the Deadline Cloud library's Save bundle as does: the
+// job's name, in the folder the Deadline Cloud config names, or the home folder.
+export function openBundleForm() {
+  if (!canSaveBundle()) {
+    return;
+  }
+  state.savedBundle = null;
+  state.bundleForm = {
+    name: jobName().trim(),
+    location: state.account?.jobBundleDefaultDirectory ?? "",
+    exists: false,
+  };
+  refresh("submit");
+}
+
+function closeBundleForm() {
+  state.bundleForm = null;
+  refresh("submit");
+}
+
+// Creates the job bundle from the panel's values in the chosen folder and keeps it, to submit later
+// with `deadline bundle submit`. A bundle of that name that's already there is only replaced once
+// the artist has agreed, which is when overwrite is true.
+export async function saveBundle(overwrite = false) {
+  const form = state.bundleForm;
+  if (!form || !canSaveBundle()) {
+    return;
+  }
+  state.savingBundle = true;
+  refresh("submit");
+  // What the request names, which the server's answer is about, and the workflow it's for.
+  const sent = { name: form.name, location: form.location };
+  const generation = workflowGeneration;
+  try {
+    const body = await plannedWorkflow();
+    if (body) {
+      // Built right after the check, from the plan of this same workflow.
+      const result = await postJson<{ job_bundle: string; warnings?: string[] }>("/deadline/bundle", {
+        ...body,
+        ...bundleRequest(),
+        bundleName: sent.name.trim(),
+        directory: sent.location.trim(),
+        overwrite,
+      });
+      if (generation === workflowGeneration) {
+        state.savedBundle = { path: result.job_bundle };
+        if (state.bundleForm === form) {
+          state.bundleForm = null;
+        }
+      } else {
+        // Another workflow is shown now, so its panel doesn't say where this one went.
+        toast("info", `Bundle saved to ${result.job_bundle}`, 15000);
+      }
+      for (const warning of result.warnings ?? []) {
+        toast("warn", warning, 15000);
+      }
+    }
+  } catch (error) {
+    if (error instanceof RouteError && error.status === 409) {
+      // Not an error: the form asks whether to replace it, but only if it still holds the name and
+      // folder the server answered about. Overwrite is never sent for text it wasn't asked about.
+      form.exists = form.name === sent.name && form.location === sent.location;
+    } else {
+      toast("error", `Couldn't save the job bundle: ${messageOf(error)}`, 10000);
+    }
+  }
+  state.savingBundle = false;
   refresh("submit");
 }
 
@@ -3209,7 +3323,102 @@ function renderSubmit() {
       { className: "dl-button dl-primary dl-wide", disabled: !canSubmit(), onClick: submit },
       "Submit to Deadline Cloud"
     ),
-    blocker ? h("div", { className: "dl-muted dl-message dl-blocker", "data-role": "submit-blocker" }, blocker) : null
+    blocker ? h("div", { className: "dl-muted dl-message dl-blocker", "data-role": "submit-blocker" }, blocker) : null,
+    state.bundleForm
+      ? renderBundleForm(state.bundleForm)
+      : h(
+          "button",
+          {
+            className: "dl-button dl-wide",
+            title: "Create the job bundle without submitting it, to submit later with deadline bundle submit.",
+            "data-role": "save-bundle",
+            disabled: !canSaveBundle(),
+            onClick: openBundleForm,
+          },
+          "Save bundle as"
+        ),
+    state.savedBundle ? renderSavedBundle(state.savedBundle) : null
+  );
+}
+
+// Save bundle as's name and location, which the library's dialog asks for too.
+function renderBundleForm(form: BundleForm) {
+  // Another name or location isn't the bundle that was asked about, so it asks again.
+  const edit = (key: "name" | "location") => (event: Event) => {
+    form[key] = inputValue(event);
+    if (form.exists) {
+      form.exists = false;
+      refresh("submit");
+    }
+  };
+  const browse = async () => {
+    const [path] = await choosePaths("folder");
+    if (path && state.bundleForm === form && !state.savingBundle) {
+      form.location = path;
+      form.exists = false;
+      refresh("submit");
+    }
+  };
+  return h(
+    "div",
+    { className: "dl-bundle-form", "data-role": "bundle-form" },
+    // Not editable while it saves, so the request and the question about replacing stay the same.
+    field(
+      "Name",
+      h("input", { className: "dl-input", name: "bundle-name", value: form.name, disabled: state.savingBundle, onInput: edit("name") })
+    ),
+    field(
+      "Location",
+      h("input", {
+        className: "dl-input",
+        name: "bundle-location",
+        value: form.location,
+        disabled: state.savingBundle,
+        onInput: edit("location"),
+      }),
+      undefined,
+      undefined,
+      h(
+        "button",
+        {
+          className: "dl-button",
+          "aria-label": "Browse for the folder to save the bundle in",
+          disabled: state.savingBundle,
+          onClick: browse,
+        },
+        "Browse…"
+      )
+    ),
+    form.exists ? warning("dl-note", `A job bundle named ${form.name.trim()} is already in that folder. Overwrite it?`) : null,
+    h(
+      "div",
+      { className: "dl-row" },
+      h(
+        "button",
+        {
+          className: "dl-button dl-primary",
+          "data-role": "bundle-save",
+          disabled: !canSaveBundle(),
+          onClick: () => saveBundle(form.exists),
+        },
+        state.savingBundle ? "Saving…" : form.exists ? "Overwrite" : "Save"
+      ),
+      h("button", { className: "dl-button", "data-role": "bundle-cancel", onClick: closeBundleForm }, "Cancel")
+    )
+  );
+}
+
+// The folder of the bundle the last save made, as the library's dialog reports it.
+function renderSavedBundle({ path }: SavedBundle) {
+  return h(
+    "div",
+    { className: "dl-row dl-submitted", "data-role": "saved-bundle" },
+    icon("circle-check", "dl-success"),
+    h("span", { className: "dl-grow" }, `Bundle saved to ${path}`),
+    iconButton("copy", "Copy the folder's path", () => {
+      navigator.clipboard?.writeText(path);
+      toast("info", "Copied the folder's path.", 2000);
+    })
   );
 }
 
@@ -3589,6 +3798,7 @@ button.dl-action-button:hover, .dl-primary:hover:not(:disabled) {
 .dl-panel > .dl-slot-submit { position: sticky; bottom: 0; z-index: 1; margin-top: auto; padding: 12px 16px 16px;
   border-top: 1px solid var(--dl-border); background: var(--dl-bg); }
 .dl-submit { gap: 10px; }
+.dl-bundle-form { display: flex; flex-direction: column; gap: 8px; }
 .dl-blocker { font-size: 12px; line-height: 1.45; }
 .dl-popover { position: fixed; z-index: var(--z-index-overlay, 1700); width: 380px; max-width: calc(100vw - 16px);
   display: flex; flex-direction: column; gap: 10px; padding: 12px; border: 1px solid var(--dl-border);

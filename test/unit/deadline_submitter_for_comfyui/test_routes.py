@@ -12,6 +12,7 @@ import os
 import platform
 import re
 import shlex
+import shutil
 import sys
 import textwrap
 import time
@@ -527,7 +528,18 @@ def bridge_requests(path: Path) -> list[dict]:
     return [json.loads(line) for line in path.read_text().splitlines()]
 
 
+def chosen_folder(comfy) -> Path:
+    """A folder the artist chose to save bundles in, which isn't ComfyUI's own."""
+    folder = comfy.tmp_path / "saved bundles"
+    folder.mkdir(exist_ok=True)
+    return folder
+
+
 async def call(comfy, path, body, remote="127.0.0.1", headers=None):
+    # Save bundle as asks where to save it. Most tests don't care.
+    if path == "/deadline/bundle" and isinstance(body, dict) and "directory" not in body:
+        body = {**body, "directory": str(chosen_folder(comfy))}
+
     @web.middleware
     async def set_remote(request, handler):
         return await handler(request.clone(remote=remote))
@@ -2438,6 +2450,318 @@ def test_bundle_rejects_bad_host_requirements(comfy, monkeypatch):
     )
     assert status == 400
     assert "hostRequirements" in response["error"]
+
+
+def _save(comfy, **fields):
+    """Saves a bundle the way the panel does, into the chosen folder unless a test says otherwise."""
+    return run(call(comfy, "/deadline/bundle", {**JOB, "settings": {"name": "Fox"}, **fields}))
+
+
+def test_a_saved_bundle_goes_where_the_artist_chose_under_the_name_they_gave(comfy, monkeypatch):
+    fake_bridge(monkeypatch, comfy.tmp_path, {})
+    folder = chosen_folder(comfy)
+    if os.name != "nt":
+        folder.chmod(0o755)
+    status, response = _save(comfy, bundleName="my bundle")
+    assert status == 200
+    bundle = folder / "my bundle"
+    assert Path(response["job_bundle"]) == bundle
+    assert (bundle / "template.yaml").is_file()
+    assert (bundle / "parameter_values.yaml").is_file()
+    # Not in ComfyUI's own folder, which is where submissions go.
+    assert not (comfy.tmp_path / "user" / "deadline_submissions").exists()
+    # The folder the artist chose keeps its permissions. Only the bundle is private.
+    if os.name != "nt":
+        assert folder.stat().st_mode & 0o777 == 0o755
+        assert bundle.stat().st_mode & 0o777 == 0o700
+    values = yaml.safe_load((bundle / "parameter_values.yaml").read_text())["parameterValues"]
+    assert {item["name"]: item["value"] for item in values}["WorkflowFile"] == str(
+        bundle / "fox_api.json"
+    )
+
+
+def test_a_saved_bundle_is_named_for_the_job_unless_told_otherwise(comfy, monkeypatch):
+    fake_bridge(monkeypatch, comfy.tmp_path, {})
+    status, response = _save(comfy)
+    assert status == 200
+    assert Path(response["job_bundle"]) == chosen_folder(comfy) / "Fox"
+
+
+@pytest.mark.parametrize(
+    ("name", "folder"),
+    [
+        ("a/b", "a_b"),
+        ("a\x00b", "a_b"),
+        # A slash can't leave the folder, so a traversal is only renamed.
+        ("../x", ".._x"),
+        ("job: 1", "job: 1" if os.name != "nt" else "job_ 1"),
+    ],
+)
+def test_a_saved_bundles_name_only_loses_the_characters_its_system_cant_have(
+    comfy, monkeypatch, name, folder
+):
+    fake_bridge(monkeypatch, comfy.tmp_path, {})
+    status, response = _save(comfy, bundleName=name)
+    assert status == 200
+    assert Path(response["job_bundle"]).name == folder
+
+
+@pytest.mark.parametrize("name", ["", "..", ".", "///", 5, ["x"]])
+def test_a_saved_bundle_needs_a_name_that_is_safe_as_a_folder(comfy, monkeypatch, name):
+    fake_bridge(monkeypatch, comfy.tmp_path, {})
+    status, response = _save(comfy, bundleName=name)
+    assert status == 400
+    assert "bundle name" in response["error"] or "bundleName" in response["error"]
+    assert list(chosen_folder(comfy).iterdir()) == []
+
+
+@pytest.mark.parametrize(
+    ("directory", "error"),
+    [
+        (None, "Choose where to save the bundle."),
+        ("", "Choose where to save the bundle."),
+        ("relative/folder", "has to be an absolute path"),
+        ("MISSING", "does not exist or is not a directory"),
+    ],
+)
+def test_a_saved_bundle_needs_a_folder_that_exists(comfy, monkeypatch, directory, error):
+    fake_bridge(monkeypatch, comfy.tmp_path, {})
+    if directory == "MISSING":
+        directory = str(comfy.tmp_path / "nowhere")
+    status, response = _save(comfy, directory=directory)
+    assert status == 400
+    assert error in response["error"]
+
+
+def test_a_bundle_that_exists_is_only_replaced_when_the_artist_says_to(comfy, monkeypatch):
+    fake_bridge(monkeypatch, comfy.tmp_path, {})
+    assert _save(comfy)[0] == 200
+    bundle = chosen_folder(comfy) / "Fox"
+    (bundle / "notes.txt").write_text("from before")
+    status, response = _save(comfy)
+    assert status == 409
+    assert "already exists" in response["error"]
+    assert str(bundle) in response["error"]
+    assert (bundle / "notes.txt").read_text() == "from before"
+    status, response = _save(comfy, overwrite=True)
+    assert status == 200
+    assert Path(response["job_bundle"]) == bundle
+    assert not (bundle / "notes.txt").exists()
+    assert (bundle / "template.yaml").is_file()
+    # What was kept aside meanwhile is gone.
+    assert [path.name for path in chosen_folder(comfy).iterdir()] == ["Fox"]
+
+
+@pytest.mark.parametrize("kind", ["folder", "file", "symlink"])
+@pytest.mark.parametrize("overwrite", [False, True])
+def test_a_saved_bundle_never_replaces_something_that_isnt_a_job_bundle(
+    comfy, monkeypatch, kind, overwrite
+):
+    fake_bridge(monkeypatch, comfy.tmp_path, {})
+    target = chosen_folder(comfy) / "Fox"
+    elsewhere = comfy.tmp_path / "project"
+    elsewhere.mkdir()
+    (elsewhere / "scene.blend").write_text("precious")
+    if kind == "folder":
+        shutil.copytree(elsewhere, target)
+    elif kind == "file":
+        target.write_text("precious")
+    else:
+        try:
+            target.symlink_to(elsewhere, target_is_directory=True)
+        except OSError:
+            pytest.skip("Needs the privilege to make symlinks")
+    status, response = _save(comfy, overwrite=overwrite)
+    assert status == 400
+    assert "is not a job bundle" in response["error"]
+    assert (elsewhere / "scene.blend").read_text() == "precious"
+    assert [path.name for path in chosen_folder(comfy).iterdir()] == ["Fox"]
+
+
+def test_overwrite_has_to_be_true_or_false(comfy, monkeypatch):
+    fake_bridge(monkeypatch, comfy.tmp_path, {})
+    status, response = _save(comfy, overwrite="yes")
+    assert (status, response) == (400, {"error": "overwrite must be true or false."})
+
+
+def test_a_failed_save_leaves_no_bundle_and_keeps_the_one_it_would_replace(comfy, monkeypatch):
+    fake_bridge(monkeypatch, comfy.tmp_path, {})
+
+    staging = comfy.routes._stage_prepared
+
+    def fail(*args):
+        raise comfy.routes.SubmitError("No space left")
+
+    # Fails after the bundle's folder was made, as copying a model into it would.
+    monkeypatch.setattr(comfy.routes, "_stage_prepared", fail)
+    status, response = _save(comfy)
+    assert (status, response) == (400, {"error": "No space left"})
+    assert list(chosen_folder(comfy).iterdir()) == []
+    monkeypatch.setattr(comfy.routes, "_stage_prepared", staging)
+    assert _save(comfy)[0] == 200
+    (chosen_folder(comfy) / "Fox" / "notes.txt").write_text("from before")
+    monkeypatch.setattr(comfy.routes, "_stage_prepared", fail)
+    status, _ = _save(comfy, overwrite=True)
+    assert status == 400
+    # The good bundle is back, and nothing else is left.
+    assert [path.name for path in chosen_folder(comfy).iterdir()] == ["Fox"]
+    assert (chosen_folder(comfy) / "Fox" / "notes.txt").read_text() == "from before"
+
+
+def _save_with_notes(comfy, monkeypatch) -> Path:
+    """Saves a bundle that has a file of its own in it, to tell it from a new one."""
+    fake_bridge(monkeypatch, comfy.tmp_path, {})
+    assert _save(comfy)[0] == 200
+    bundle = chosen_folder(comfy) / "Fox"
+    (bundle / "notes.txt").write_text("from before")
+    return bundle
+
+
+def _body(comfy, **fields) -> dict:
+    return {**JOB, "settings": {"name": "Fox"}, "directory": str(chosen_folder(comfy)), **fields}
+
+
+def test_two_saves_of_one_name_dont_destroy_each_others_bundle(comfy, monkeypatch):
+    """A bundle is made in its place, so an overlapping save finds the other one's folder."""
+    fake_bridge(monkeypatch, comfy.tmp_path, {})
+
+    async def both(**fields):
+        return await asyncio.gather(
+            call(comfy, "/deadline/bundle", _body(comfy, **fields)),
+            call(comfy, "/deadline/bundle", _body(comfy, **fields)),
+        )
+
+    async def scenario():
+        # One event loop, as in ComfyUI: the lock that serializes the saves belongs to it.
+        return await both(), await both(overwrite=True)
+
+    first, second = run(scenario())
+    assert sorted(status for status, _ in first) == [200, 409]
+    bundle = chosen_folder(comfy) / "Fox"
+    assert (bundle / "template.yaml").is_file()
+    assert (bundle / "parameter_values.yaml").is_file()
+    # Both told to overwrite: one after the other, and the bundle is whole at the end.
+    assert [status for status, _ in second] == [200, 200]
+    assert (bundle / "parameter_values.yaml").is_file()
+    assert [path.name for path in chosen_folder(comfy).iterdir()] == ["Fox"]
+
+
+def test_a_folder_someone_else_made_meanwhile_is_not_deleted(comfy, monkeypatch):
+    fake_bridge(monkeypatch, comfy.tmp_path, {})
+    bundle = chosen_folder(comfy) / "Fox"
+
+    def appears(*args, **kwargs):
+        bundle.mkdir()
+        (bundle / "theirs.txt").write_text("not ours")
+        return staging(*args, **kwargs)
+
+    staging = comfy.routes.create_job_bundle
+    monkeypatch.setattr(comfy.routes, "create_job_bundle", appears)
+    status, response = _save(comfy)
+    assert status == 400
+    assert "already exists" in response["error"]
+    assert (bundle / "theirs.txt").read_text() == "not ours"
+
+
+def test_a_filesystem_error_is_answered_in_json_and_undone(comfy, monkeypatch):
+    """A full disk or a folder that can't be written to isn't a plain-text 500."""
+    bundle = _save_with_notes(comfy, monkeypatch)
+
+    def fail(*args):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(comfy.routes, "_stage_prepared", fail)
+    status, response = _save(comfy, overwrite=True)
+    assert (status, response) == (500, {"error": "disk full"})
+    assert [path.name for path in chosen_folder(comfy).iterdir()] == ["Fox"]
+    assert (bundle / "notes.txt").read_text() == "from before"
+
+
+def test_an_earlier_bundle_that_is_in_use_stays_where_it_is(comfy, monkeypatch):
+    """On Windows a folder with a file open can't be renamed. Nothing is deleted for that."""
+    bundle = _save_with_notes(comfy, monkeypatch)
+
+    def in_use(self, target):
+        raise PermissionError("in use")
+
+    monkeypatch.setattr(Path, "rename", in_use)
+    status, response = _save(comfy, overwrite=True)
+    assert (status, response) == (500, {"error": "in use"})
+    assert [path.name for path in chosen_folder(comfy).iterdir()] == ["Fox"]
+    assert (bundle / "notes.txt").read_text() == "from before"
+
+
+def test_a_mistake_in_the_request_moves_the_earlier_bundle_nowhere(comfy, monkeypatch):
+    bundle = _save_with_notes(comfy, monkeypatch)
+    moves = []
+    renamed = Path.rename
+    monkeypatch.setattr(
+        Path, "rename", lambda self, target: moves.append(self) or renamed(self, target)
+    )
+    monkeypatch.setattr(comfy.routes.os, "replace", lambda *args: moves.append(args))
+    status, response = _save(comfy, overwrite=True, parameters={"WorkflowTimeout": "30"})
+    assert status == 400
+    assert "must be at least 60" in response["error"]
+    assert moves == []
+    assert (bundle / "notes.txt").read_text() == "from before"
+
+
+def test_an_earlier_bundle_that_cant_be_deleted_is_reported(comfy, monkeypatch):
+    _save_with_notes(comfy, monkeypatch)
+    monkeypatch.setattr(comfy.routes, "_remove_saved_bundle", lambda path: False)
+    status, response = _save(comfy, overwrite=True)
+    assert status == 200
+    [aside] = [path for path in chosen_folder(comfy).iterdir() if path.name != "Fox"]
+    assert aside.name.startswith(".Fox.replaced-")
+    assert any(f"What's left is in {aside}" in warning for warning in response["warnings"])
+
+
+def test_a_failed_save_says_where_the_earlier_bundle_is_when_it_cant_put_it_back(
+    comfy, monkeypatch
+):
+    _save_with_notes(comfy, monkeypatch)
+
+    def fail(*args):
+        raise comfy.routes.SubmitError("No space left")
+
+    monkeypatch.setattr(comfy.routes, "_stage_prepared", fail)
+    # What the failed save made can't be deleted, so the earlier bundle can't take its place.
+    monkeypatch.setattr(comfy.routes, "_remove_saved_bundle", lambda path: False)
+    status, response = _save(comfy, overwrite=True)
+    assert status == 400
+    [aside] = [path for path in chosen_folder(comfy).iterdir() if path.name != "Fox"]
+    assert "No space left" in response["error"]
+    assert "couldn't be fully deleted" in response["error"]
+    assert f"The earlier bundle is kept in {aside}" in response["error"]
+    assert (aside / "notes.txt").read_text() == "from before"
+
+
+def test_a_saved_bundle_with_read_only_files_can_be_deleted(comfy):
+    folder = comfy.tmp_path / "gone"
+    (folder / "models").mkdir(parents=True)
+    model = folder / "models" / "m.safetensors"
+    model.write_text("weights")
+    model.chmod(0o444)
+    (folder / "models").chmod(0o555)
+    assert comfy.routes._remove_saved_bundle(folder) is True
+    assert not folder.exists()
+
+
+def test_deleting_a_saved_bundle_never_changes_what_a_link_in_it_points_at(comfy):
+    elsewhere = comfy.tmp_path / "models" / "m.safetensors"
+    elsewhere.parent.mkdir()
+    elsewhere.write_text("weights")
+    elsewhere.chmod(0o444)
+    folder = comfy.tmp_path / "gone"
+    folder.mkdir()
+    try:
+        (folder / "link").symlink_to(elsewhere)
+    except OSError:
+        pytest.skip("Needs the privilege to make symlinks")
+    assert comfy.routes._remove_saved_bundle(folder) is True
+    assert elsewhere.read_text() == "weights"
+    if os.name != "nt":
+        assert elsewhere.stat().st_mode & 0o777 == 0o444
 
 
 def test_a_submission_whose_output_cant_be_read_is_stopped_and_reported(comfy, monkeypatch):

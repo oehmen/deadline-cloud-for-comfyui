@@ -414,6 +414,81 @@ def test_create_job_bundle(tmp_path):
     assert json.loads(workflow_path.read_text()) == API_WORKFLOW
 
 
+def test_create_job_bundle_in_a_folder_the_artist_chose_keeps_that_folders_permissions(tmp_path):
+    chosen = tmp_path / "chosen"
+    chosen.mkdir()
+    if os.name != "nt":
+        chosen.chmod(0o755)
+    bundle_dir, workflow_path = create_job_bundle(
+        submit.JOB_TEMPLATE, API_WORKFLOW, "my workflow", chosen, folder="My Bundle"
+    )
+    assert bundle_dir == chosen / "My Bundle"
+    assert workflow_path == bundle_dir / "my_workflow_api.json"
+    if os.name != "nt":
+        assert stat.S_IMODE(chosen.stat().st_mode) == 0o755
+        assert stat.S_IMODE(bundle_dir.stat().st_mode) == 0o700
+
+
+def test_create_job_bundle_leaves_a_folder_that_was_already_there_alone(tmp_path):
+    """Whoever made it may be using it, so the caller must not delete it as its own."""
+    (tmp_path / "Fox").mkdir()
+    (tmp_path / "Fox" / "theirs.txt").write_text("not ours")
+    with pytest.raises(submit.BundleExistsError):
+        create_job_bundle(submit.JOB_TEMPLATE, API_WORKFLOW, "w", tmp_path, folder="Fox")
+    assert (tmp_path / "Fox" / "theirs.txt").read_text() == "not ours"
+
+
+def test_get_safe_path_accepts_a_folder_in_a_root(tmp_path):
+    """A root such as C:\\ or / already ends in a separator."""
+    root = Path(tmp_path.anchor)
+    assert get_safe_path("bundle", root) == Path(os.path.realpath(root)) / "bundle"
+    with pytest.raises(ValueError):
+        get_safe_path("..", root / "bundle")
+    with pytest.raises(ValueError):
+        get_safe_path(".", root)
+
+
+def test_create_job_bundle_wont_make_the_chosen_folder(tmp_path):
+    """Only ComfyUI's own submissions folder is made, and made private."""
+    with pytest.raises(FileNotFoundError):
+        create_job_bundle(
+            submit.JOB_TEMPLATE, API_WORKFLOW, "w", tmp_path / "missing", folder="bundle"
+        )
+    assert not (tmp_path / "missing").exists()
+
+
+@pytest.mark.parametrize(
+    ("name", "platform", "expected"),
+    [
+        ("My bundle", "linux", "My bundle"),
+        ("a/b", "linux", "a_b"),
+        ("a\\b", "linux", "a\\b"),
+        ("a\\b", "win32", "a_b"),
+        ("job: 1", "linux", "job: 1"),
+        ("job: 1", "win32", "job_ 1"),
+        ("a\x00\x1fb", "linux", "a_b"),
+        ("../x", "linux", ".._x"),
+    ],
+)
+def test_sanitize_bundle_name_only_replaces_what_the_system_cant_have(name, platform, expected):
+    assert submit.sanitize_bundle_name(name, platform) == expected
+
+
+@pytest.mark.parametrize("name", ["", ".", "..", "///", "\x00", "_"])
+@pytest.mark.parametrize("platform", ["linux", "win32"])
+def test_sanitize_bundle_name_refuses_names_with_nothing_left(name, platform):
+    with pytest.raises(ValueError):
+        submit.sanitize_bundle_name(name, platform)
+
+
+def test_is_job_bundle_dir_wants_a_template(tmp_path):
+    assert not submit.is_job_bundle_dir(tmp_path / "missing")
+    assert not submit.is_job_bundle_dir(tmp_path)
+    (tmp_path / "template.json").write_text("{}")
+    assert submit.is_job_bundle_dir(tmp_path)
+    assert not submit.is_job_bundle_dir(tmp_path / "template.json")
+
+
 def test_create_job_bundle_keeps_json_template(tmp_path):
     template = tmp_path / "studio.json"
     template.write_text("{}")

@@ -93,6 +93,11 @@ Linux and macOS, only the user that runs ComfyUI can open the bundles folder and
 models and custom nodes are often links that keep your files' permissions, but they can only be
 reached through the bundle. On Windows, bundles inherit the permissions of ComfyUI's user folder.
 
+A bundle saved with [Save bundle as](panel.md#save-bundle-as) is in the folder you chose, which
+keeps its own permissions and can be on shared storage. On Linux and macOS the bundle's own folder
+and its files are still limited to the user that runs ComfyUI. On Windows the bundle inherits that
+folder's permissions, so choose a folder that only you can read.
+
 The setup script writes `deadline_cloud_submitter.json` with mode `0600`, since it can name your
 studio's conda channel.
 

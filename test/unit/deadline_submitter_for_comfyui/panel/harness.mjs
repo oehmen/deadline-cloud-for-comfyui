@@ -213,6 +213,7 @@ api.handlers["/deadline/cloud/status"] = async () => ({
   authenticationStatus: "AUTHENTICATED",
   farmId: "farm-1",
   queueId: "queue-1",
+  jobBundleDefaultDirectory: "/home/artist",
 });
 // The account's default farm and queue are listed, so the panel shows them as chosen.
 api.handlers["/deadline/cloud/farms"] = async () => ({ farms: [{ farmId: "farm-1", displayName: "Farm" }] });
@@ -847,6 +848,261 @@ if (scenario === "toolbar-button") {
   };
   await ui.loadAccount(true);
   result.afterFailedCheck = shown();
+}
+if (scenario === "save-bundle") {
+  // Save bundle as asks for a name and a location, as the Deadline Cloud library's dialog does,
+  // creates the bundle without submitting it, and shows its folder. It doesn't need an account, a
+  // farm or a queue.
+  installDom();
+  const copied = [];
+  Object.defineProperty(navigator, "clipboard", { value: { writeText: (text) => copied.push(text) }, configurable: true });
+  const section = () => {
+    const container = new NodeStub("div");
+    ui.__createView(container, ["submit"]);
+    return container;
+  };
+  const role = (container, name) => buttonsIn(container).find((button) => button.getAttribute("data-role") === name);
+  const field = (container, name) =>
+    descendants(container).find((node) => node.tag === "input" && node.getAttribute("name") === name);
+  const disabled = (button) => (button ? button.getAttribute("disabled") !== null : null);
+  const texts = (container, className) => withClass(container, className).map(text);
+  // Types into a field, as the browser does.
+  const type = (input, value) => {
+    input.value = value;
+    input.listeners.input({ target: input });
+  };
+  const click = async (button) => {
+    button.listeners.click();
+    await settle();
+  };
+  const bundleCalls = () => api.calls.filter(({ path }) => path === "/deadline/bundle").map(({ body }) => body);
+  const saved = [];
+  api.handlers["/deadline/bundle"] = async (body) => {
+    const path = `${body.directory}/${body.bundleName}`;
+    return { job_bundle: path, warnings: saved.length ? [] : ["Careful"] };
+  };
+
+  // The panel starts with a button, and no form.
+  let container = section();
+  result.initial = {
+    label: text(role(container, "save-bundle")),
+    disabled: disabled(role(container, "save-bundle")),
+    form: Boolean(role(container, "bundle-save")),
+    submit: ui.canSubmit(),
+  };
+
+  // It asks for the job's name, in the folder the Deadline Cloud config names.
+  await click(role(container, "save-bundle"));
+  container = section();
+  result.form = {
+    name: field(container, "bundle-name").value,
+    location: field(container, "bundle-location").value,
+    buttons: buttonsIn(container).map(text),
+    note: texts(container, "dl-note"),
+  };
+  result.noRequestYet = bundleCalls().length;
+
+  // Saving sends the same job as Submit, to the chosen folder, and shows the bundle's folder.
+  await click(role(container, "bundle-save"));
+  const [call] = bundleCalls();
+  result.request = {
+    image: call.workflow[1].inputs.image,
+    attachments: call.attachments.filenames,
+    bundleName: call.bundleName,
+    directory: call.directory,
+    overwrite: call.overwrite,
+    farmId: call.farmId ?? null,
+    submissionId: call.submissionId ?? null,
+  };
+  result.jobsSubmitted = jobs().length;
+  result.toasts = app.toasts.map(({ severity }) => severity);
+  container = section();
+  result.saved = texts(container, "dl-submitted");
+  result.formAfterSaving = Boolean(role(container, "bundle-save"));
+  buttonsIn(container).find((button) => button.attributes.title === "Copy the folder's path").listeners.click();
+  result.copied = copied;
+  result.savingAfter = state.savingBundle;
+  saved.push(true);
+
+  // A name and location typed in are what's sent. A bundle that's already there asks before it's
+  // replaced, and only the artist's yes sends overwrite.
+  await click(role(container, "save-bundle"));
+  container = section();
+  type(field(container, "bundle-name"), "  shot 12  ");
+  type(field(container, "bundle-location"), "/studio/bundles");
+  api.handlers["/deadline/bundle"] = async () => {
+    throw Object.assign(new Error("Bundle 'shot 12' already exists"), { status: 409 });
+  };
+  const toastsBeforeExists = app.toasts.length;
+  await click(role(section(), "bundle-save"));
+  container = section();
+  result.exists = {
+    label: text(role(container, "bundle-save")),
+    note: texts(container, "dl-note"),
+    newToasts: app.toasts.length - toastsBeforeExists,
+    saving: state.savingBundle,
+    form: Boolean(role(container, "bundle-cancel")),
+  };
+  // Another name isn't the bundle it asked about, so it asks again.
+  type(field(section(), "bundle-name"), "shot 13");
+  result.afterRename = {
+    label: text(role(section(), "bundle-save")),
+    note: texts(section(), "dl-note"),
+  };
+  type(field(section(), "bundle-name"), "shot 12");
+  await click(role(section(), "bundle-save"));
+  result.exists2 = text(role(section(), "bundle-save"));
+  api.handlers["/deadline/bundle"] = async (body) => ({ job_bundle: `${body.directory}/${body.bundleName}`, warnings: [] });
+  await click(role(section(), "bundle-save"));
+  const calls = bundleCalls().slice(1);
+  result.sent = calls.map(({ bundleName, directory, overwrite }) => ({ bundleName, directory, overwrite }));
+  result.savedAgain = texts(section(), "dl-submitted");
+
+  // Cancel closes the form without a request.
+  await click(role(section(), "save-bundle"));
+  const before = bundleCalls().length;
+  await click(role(section(), "bundle-cancel"));
+  result.cancel = { form: Boolean(role(section(), "bundle-save")), requests: bundleCalls().length - before };
+
+  // Browse chooses the folder on the ComfyUI machine.
+  await click(role(section(), "save-bundle"));
+  api.handlers["/deadline/choose"] = async (body) => ({ paths: body.kind === "folder" ? ["/chosen/folder"] : [] });
+  const browse = buttonsIn(section()).find((button) => button.getAttribute("aria-label") === "Browse for the folder to save the bundle in");
+  await click(browse);
+  result.browsed = field(section(), "bundle-location").value;
+
+  // A failure says why, and keeps the form for another try.
+  api.handlers["/deadline/bundle"] = async () => {
+    throw new Error("No space left");
+  };
+  const toastsBefore = app.toasts.length;
+  await click(role(section(), "bundle-save"));
+  result.failure = {
+    form: Boolean(role(section(), "bundle-save")),
+    saved: texts(section(), "dl-submitted"),
+    toasts: app.toasts.slice(toastsBefore).map(({ severity, detail }) => [severity, detail]),
+    saving: state.savingBundle,
+  };
+  await click(role(section(), "bundle-cancel"));
+
+  // Not logged in, with no farm or queue chosen: Submit is off, and saving isn't.
+  api.handlers["/deadline/bundle"] = async (body) => ({ job_bundle: `${body.directory}/${body.bundleName}`, warnings: [] });
+  state.account = { authenticationStatus: "NEEDS_LOGIN" };
+  state.farmId = "";
+  container = section();
+  result.withoutAccount = { submit: ui.canSubmit(), save: disabled(role(container, "save-bundle")) };
+  await click(role(container, "save-bundle"));
+  // Without the config's folder, the location starts empty, for the artist to fill in.
+  result.emptyLocation = field(section(), "bundle-location").value;
+  type(field(section(), "bundle-location"), "/anywhere");
+  await click(role(section(), "bundle-save"));
+  result.savedWithoutAccount = texts(section(), "dl-submitted");
+
+  // A value a field can't send keeps saving off, as it does Submit.
+  const priority = state.settings.priority;
+  state.settings.priority = "101";
+  result.badValue = disabled(role(section(), "save-bundle"));
+  state.settings.priority = priority;
+
+  // A submit replaces the form and the folder, and while it runs the section shows only that.
+  state.account = { authenticationStatus: "AUTHENTICATED", jobBundleDefaultDirectory: "/home/artist" };
+  state.farmId = "farm-1";
+  await click(role(section(), "save-bundle"));
+  result.formBeforeSubmit = Boolean(role(section(), "bundle-save"));
+  await submitAgain();
+  result.afterSubmit = { form: state.bundleForm, saved: state.savedBundle };
+  result.whileSubmitting = {
+    can: ui.canSaveBundle(),
+    button: Boolean(role(section(), "save-bundle")),
+    form: Boolean(role(section(), "bundle-save")),
+  };
+}
+if (scenario === "save-bundle-state") {
+  // What Save bundle as keeps while a request is out, and when another workflow is opened.
+  installDom();
+  const section = () => {
+    const container = new NodeStub("div");
+    ui.__createView(container, ["submit"]);
+    return container;
+  };
+  const role = (container, name) => buttonsIn(container).find((button) => button.getAttribute("data-role") === name);
+  const field = (container, name) =>
+    descendants(container).find((node) => node.tag === "input" && node.getAttribute("name") === name);
+  const type = (input, value) => {
+    input.value = value;
+    input.listeners.input({ target: input });
+  };
+  const click = async (button) => {
+    button.listeners.click();
+    await settle();
+  };
+  const exists = async () => {
+    throw Object.assign(new Error("Bundle 'first' already exists"), { status: 409 });
+  };
+
+  // The form is locked while it saves, so what was asked and what is answered stay the same.
+  await click(role(section(), "save-bundle"));
+  type(field(section(), "bundle-name"), "first");
+  const answer = deferred();
+  api.handlers["/deadline/bundle"] = async () => {
+    await answer.promise;
+    return exists();
+  };
+  const saving = ui.saveBundle(false);
+  await settle();
+  const browse = () =>
+    buttonsIn(section()).find((button) => button.getAttribute("aria-label") === "Browse for the folder to save the bundle in");
+  const isDisabled = (node) => node.getAttribute("disabled") !== null;
+  result.lockedWhileSaving = {
+    name: isDisabled(field(section(), "bundle-name")),
+    location: isDisabled(field(section(), "bundle-location")),
+    browse: isDisabled(browse()),
+  };
+  // Even so, a 409 that comes after the text changed isn't a question about the new text.
+  state.bundleForm.name = "second";
+  answer.resolve();
+  await saving;
+  result.lateAnswer = { exists: state.bundleForm.exists, label: text(role(section(), "bundle-save")) };
+  // A 409 for the text that was sent is the question to ask.
+  state.bundleForm.name = "first";
+  api.handlers["/deadline/bundle"] = exists;
+  await ui.saveBundle(false);
+  result.answerToWhatWasSent = { exists: state.bundleForm.exists, label: text(role(section(), "bundle-save")) };
+
+  // Opening another workflow drops the form and the folder that were for the one before.
+  api.handlers["/deadline/bundle"] = async (body) => ({ job_bundle: `${body.directory}/${body.bundleName}`, warnings: [] });
+  state.bundleForm.exists = false;
+  await ui.saveBundle(false);
+  result.savedBeforeSwitching = state.savedBundle?.path ?? null;
+  await click(role(section(), "save-bundle"));
+  result.formBeforeSwitching = state.bundleForm !== null;
+  await openWorkflow("other.json");
+  result.afterSwitching = { form: state.bundleForm, saved: state.savedBundle };
+  result.sectionAfterSwitching = {
+    form: Boolean(role(section(), "bundle-save")),
+    saved: withClass(section(), "dl-submitted").length,
+    button: Boolean(role(section(), "save-bundle")),
+  };
+
+  // A save that finishes after the switch says where it went in a toast, not under the other workflow.
+  await click(role(section(), "save-bundle"));
+  const late = deferred();
+  api.handlers["/deadline/bundle"] = async () => {
+    await late.promise;
+    return { job_bundle: "/studio/late", warnings: [] };
+  };
+  const toastsBefore = app.toasts.length;
+  const pending = ui.saveBundle(false);
+  await settle();
+  await openWorkflow("fox.json");
+  late.resolve();
+  await pending;
+  result.lateSave = {
+    saved: state.savedBundle,
+    form: state.bundleForm,
+    toasts: app.toasts.slice(toastsBefore).map(({ severity, detail }) => [severity, detail]),
+    saving: state.savingBundle,
+  };
 }
 // A template's parameters: a path the submitter fills in, a path the artist can set, a number, a
 // list of choices, a checkbox, text, and one the panel hides, as ours hides Attach Custom Nodes.

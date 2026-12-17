@@ -120,6 +120,39 @@ For the timeouts' defaults and limits, see [Timeouts](job-reference.md#timeouts)
 A [custom job template](configuration.md#custom-job-templates) with other visible parameters adds
 them under **Advanced settings > Job parameters**.
 
+### Save bundle as
+
+**Save bundle as**, under **Submit to Deadline Cloud**, creates the same
+[job bundle](job-reference.md#the-job-bundle) as a submission but doesn't submit it. It works like
+**Save bundle as** in the other Deadline Cloud submitters, such as Maya and Blender, and asks for:
+
+- **Name**: the job's name to start with. The folder is named for it, with only the characters your
+  system can't have in a folder name replaced.
+- **Location**: the folder to save it in. It starts as the Deadline Cloud config's
+  `settings.job_bundle_default_directory`, or your home folder. **Browse…** opens a folder dialog on
+  the ComfyUI machine.
+
+The panel then shows the bundle's folder, with a button to copy its path. Unlike a submission's
+bundle, it isn't deleted afterwards. Submit it later with the Deadline Cloud CLI:
+
+```
+deadline bundle submit <the bundle's folder>
+```
+
+If the folder already holds a job bundle of that name, **Overwrite** replaces it, and the old one is
+kept until the new one is done. Anything that isn't a job bundle is never replaced: choose another
+name or location.
+
+It needs the workflow read and every field valid, but not a login, a farm or a queue. Choose them
+when you submit, or pass them to the CLI. The bundle only has the queue's parameters when you are
+logged in and a queue is chosen, so its details have loaded. Without a login, **Location** starts
+empty when the Deadline Cloud config can't be read, and you fill it in.
+
+The bundle holds the full paths of its own folder and of the files it uses on this computer, so
+submit it from this computer and from where it was saved. Moving or renaming the folder breaks it.
+Save it again instead. Saves run one at a time. Saving to the queue's S3 bucket, which the other
+submitters' dialog also offers, isn't supported.
+
 ## Settings saved in the workflow
 
 When you submit, the panel saves these settings in the workflow, and loads them again when you open

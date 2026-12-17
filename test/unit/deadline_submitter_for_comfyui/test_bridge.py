@@ -7,6 +7,7 @@ client library records the calls.
 import enum
 import io
 import json
+import os
 import sys
 import types
 from pathlib import Path
@@ -115,6 +116,7 @@ class FakeConfigFile:
             "defaults.queue_id": "queue-1",
             "settings.storage_profile_id": "",
             "defaults.job_attachments_file_system": "COPIED",
+            "settings.job_bundle_default_directory": "",
         }
         self.written = None
 
@@ -155,6 +157,9 @@ def run(monkeypatch, capsys, command, request=None, answers=()):
 def test_status(deadline_api, monkeypatch, capsys):
     code, events = run(monkeypatch, capsys, "status")
     assert code == 0
+    # Save bundle as starts in the home folder, as the library's own dialog does, when
+    # settings.job_bundle_default_directory isn't set.
+    assert events[0]["data"].pop("jobBundleDefaultDirectory") == os.path.expanduser("~")
     assert events == [
         {
             "event": "result",
@@ -169,6 +174,24 @@ def test_status(deadline_api, monkeypatch, capsys):
             },
         }
     ]
+
+
+def test_status_reports_the_folder_save_bundle_as_starts_in(deadline_api, monkeypatch, capsys):
+    deadline_api.config_file.settings["settings.job_bundle_default_directory"] = "~/bundles"
+    _, events = run(monkeypatch, capsys, "status")
+    assert events[0]["data"]["jobBundleDefaultDirectory"] == os.path.expanduser("~/bundles")
+
+
+def test_status_still_checks_the_account_when_the_library_lacks_the_bundle_setting(
+    deadline_api, monkeypatch, capsys
+):
+    """Where Save bundle as starts is only a convenience. It can't break the login check."""
+    del deadline_api.config_file.settings["settings.job_bundle_default_directory"]
+    code, events = run(monkeypatch, capsys, "status")
+    assert code == 0
+    data = events[0]["data"]
+    assert data["authenticationStatus"] == "AUTHENTICATED"
+    assert data["jobBundleDefaultDirectory"] == os.path.expanduser("~")
 
 
 def test_login_reports_that_its_waiting(deadline_api, monkeypatch, capsys):

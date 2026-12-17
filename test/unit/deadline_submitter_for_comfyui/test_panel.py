@@ -458,6 +458,115 @@ def test_a_workflow_that_cant_be_planned_doesnt_count_the_last_ones_warnings(run
     assert result["failed"] == ["This job is over Deadline Cloud's limits.", BUTTONS]
 
 
+def test_save_bundle_as_asks_for_a_name_and_location_and_shows_the_folder(run_scenario):
+    """As the Deadline Cloud library's dialog does: the job's name, in the config's folder."""
+    result = run_scenario("save-bundle")
+    assert result["initial"] == {
+        "label": "Save bundle as",
+        "disabled": False,
+        "form": False,
+        "submit": True,
+    }
+    assert result["form"] == {
+        "name": "ComfyUI - fox",
+        "location": "/home/artist",
+        # The form takes the place of the Save bundle as button.
+        "buttons": ["Submit to Deadline Cloud", "Browse\u2026", "Save", "Cancel"],
+        "note": [],
+    }
+    assert result["noRequestYet"] == 0
+    # The same job as Submit sends, to the chosen folder, and no job is submitted.
+    assert result["request"] == {
+        "image": "old.png",
+        "attachments": ["/input/old.png"],
+        "bundleName": "ComfyUI - fox",
+        "directory": "/home/artist",
+        "overwrite": False,
+        "farmId": None,
+        "submissionId": None,
+    }
+    assert result["jobsSubmitted"] == 0
+    assert result["toasts"] == ["warn"]
+    assert result["saved"] == ["Bundle saved to /home/artist/ComfyUI - fox"]
+    assert result["formAfterSaving"] is False
+    assert result["copied"] == ["/home/artist/ComfyUI - fox"]
+    assert result["savingAfter"] is False
+
+
+def test_save_bundle_as_asks_before_replacing_a_bundle(run_scenario):
+    result = run_scenario("save-bundle")
+    assert result["exists"] == {
+        "label": "Overwrite",
+        "note": ["A job bundle named shot 12 is already in that folder. Overwrite it?"],
+        # Not an error, so no toast. The form stays, and it isn't saving.
+        "newToasts": 0,
+        "saving": False,
+        "form": True,
+    }
+    # Another name isn't the bundle it asked about.
+    assert result["afterRename"] == {"label": "Save", "note": []}
+    assert result["exists2"] == "Overwrite"
+    # What was typed, trimmed, and overwrite only after the artist said yes.
+    assert result["sent"] == [
+        {"bundleName": "shot 12", "directory": "/studio/bundles", "overwrite": False},
+        {"bundleName": "shot 12", "directory": "/studio/bundles", "overwrite": False},
+        {"bundleName": "shot 12", "directory": "/studio/bundles", "overwrite": True},
+    ]
+    assert result["savedAgain"] == ["Bundle saved to /studio/bundles/shot 12"]
+
+
+def test_save_bundle_as_can_be_canceled_browsed_and_fails_without_losing_the_form(run_scenario):
+    result = run_scenario("save-bundle")
+    assert result["cancel"] == {"form": False, "requests": 0}
+    # The folder dialog opens on the ComfyUI machine.
+    assert result["browsed"] == "/chosen/folder"
+    assert result["failure"]["form"] is True
+    assert result["failure"]["saved"] == []
+    assert result["failure"]["saving"] is False
+    [(severity, detail)] = result["failure"]["toasts"]
+    assert severity == "error"
+    assert detail.startswith("Couldn't save the job bundle: ")
+    assert detail.endswith("No space left")
+
+
+def test_save_bundle_as_needs_no_account_but_not_a_value_a_field_cant_send(run_scenario):
+    result = run_scenario("save-bundle")
+    # It doesn't need an account, a farm or a queue, which Submit does.
+    assert result["withoutAccount"] == {"submit": False, "save": False}
+    # Without the config's folder, the artist fills in the location.
+    assert result["emptyLocation"] == ""
+    assert result["savedWithoutAccount"] == ["Bundle saved to /anywhere/ComfyUI - fox"]
+    assert result["badValue"] is True
+
+
+def test_a_submit_replaces_save_bundle_as_and_its_folder(run_scenario):
+    result = run_scenario("save-bundle")
+    assert result["formBeforeSubmit"] is True
+    assert result["afterSubmit"] == {"form": None, "saved": None}
+    assert result["whileSubmitting"] == {"can": False, "button": False, "form": False}
+
+
+def test_save_bundle_as_asks_about_overwriting_only_the_name_that_was_sent(run_scenario):
+    result = run_scenario("save-bundle-state")
+    # While it saves, the form can't be edited, so the question can't be about other text.
+    assert result["lockedWhileSaving"] == {"name": True, "location": True, "browse": True}
+    # Even if the text changed anyway, a late 409 doesn't make Overwrite available for it.
+    assert result["lateAnswer"] == {"exists": False, "label": "Save"}
+    assert result["answerToWhatWasSent"] == {"exists": True, "label": "Overwrite"}
+
+
+def test_save_bundle_as_is_for_the_workflow_it_was_opened_in(run_scenario):
+    result = run_scenario("save-bundle-state")
+    assert result["savedBeforeSwitching"] == "/home/artist/first"
+    assert result["formBeforeSwitching"] is True
+    assert result["afterSwitching"] == {"form": None, "saved": None}
+    assert result["sectionAfterSwitching"] == {"form": False, "saved": 0, "button": True}
+    # A save that finishes in another workflow says where it went, and shows no row there.
+    assert result["lateSave"]["saved"] is None
+    assert result["lateSave"]["saving"] is False
+    assert result["lateSave"]["toasts"] == [["info", "Bundle saved to /studio/late"]]
+
+
 def test_the_toolbar_button_opens_the_panel_unless_logged_in(run_scenario):
     """Logging in, or fixing the credentials, happens in the panel's Job submission settings."""
     result = run_scenario("toolbar-button")
