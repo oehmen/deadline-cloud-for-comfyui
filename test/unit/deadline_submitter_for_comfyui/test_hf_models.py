@@ -723,3 +723,40 @@ def test_the_cache_tells_a_request_with_a_token_from_one_without(
     assert hf_models.cached_head(ref, None) is None
     assert not any("hf_secret123" in repr(key) for key in hf_models._head_answers)
     hf_models.clear_head_cache()
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_template_orders_attached_downloaded_and_studio_paths(tmp_path, enabled):
+    """Run the actual Bash argument builder with and without the worker environment."""
+    import os
+    import shutil
+    import subprocess
+
+    bash = shutil.which("bash")
+    if not bash:
+        pytest.skip("Requires Bash")
+    template = yaml.safe_load(submit.JOB_TEMPLATE.read_text(encoding="utf-8"))
+    server = next(env for env in template["jobEnvironments"] if env["name"] == "ComfyUIServer")
+    script = next(
+        f["data"] for f in server["script"]["embeddedFiles"] if "MODEL_PATH_FILES=()" in f["data"]
+    )
+    start = script.index("MODEL_PATH_FILES=()")
+    end = script.index("\n\n", script.index("MODEL_PATH_ARGS=()", start))
+    env = {
+        **os.environ,
+        "MODEL_PATHS": "attached.yaml",
+        "COMFYUI_EXTRA_MODEL_PATHS_CONFIG": "studio.yaml",
+    }
+    env.pop("COMFYUI_HF_MODEL_PATHS", None)
+    expected = ["attached.yaml"]
+    if enabled:
+        env["COMFYUI_HF_MODEL_PATHS"] = "worker paths.yaml"
+        expected.append("worker paths.yaml")
+    for path in expected:
+        (tmp_path / path).write_text("{}", encoding="utf-8")
+    expected.append("studio.yaml")
+    command = "set -eu\n" + script[start:end] + '\nprintf "%s\\n" "${MODEL_PATH_ARGS[@]}"'
+    result = subprocess.run(
+        [bash, "-c", command], cwd=tmp_path, env=env, text=True, capture_output=True, check=True
+    )
+    assert result.stdout.splitlines() == [f"--extra-model-paths-config={path}" for path in expected]
