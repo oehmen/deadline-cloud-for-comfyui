@@ -183,9 +183,7 @@ class _Prepared:
     attaches_models: bool = True
     found_models: set[str] = field(default_factory=set)
     removed_models: set[str] = field(default_factory=set)
-    # The models the worker downloads from Hugging Face instead of attaching: the job's download
-    # list, and their names, which aren't warned about as missing.
-    hf_downloads: list[dict[str, Any]] = field(default_factory=list)
+    # Downloaded models are available on the worker and need no missing-model warning.
     hf_names: set[str] = field(default_factory=set)
     # The custom node packs the workflow uses, by folder or file name.
     local_nodes: dict[str, Path] = field(default_factory=dict)
@@ -717,6 +715,8 @@ def _find_hf_downloads(
     )
     for key, reason in skipped.items():
         logger.info("Attaching %s instead of downloading it from Hugging Face: %s", key, reason)
+        if head is not None:
+            prepared.warnings.append(f"Attaching {key}: {reason}.")
     # The same check as when the bundle is written, so the plan doesn't promise a download that
     # the bundle would turn back into an upload.
     if entries and not hf_models.apply_download_list(copy.deepcopy(template_document), entries):
@@ -727,7 +727,6 @@ def _find_hf_downloads(
 def _plan_hf_downloads(
     prepared: _Prepared,
     body: dict[str, Any],
-    workflow: dict[str, Any],
     template: Path,
     bundle_dir: Path,
     config: dict[str, Any],
@@ -748,7 +747,6 @@ def _plan_hf_downloads(
             prepared.local_models.pop(key, None)
             prepared.model_directories.pop(key, None)
             prepared.hf_names.add(entry["name"])
-        prepared.hf_downloads = entries
         logger.info("%d models download from Hugging Face on the worker", len(entries))
     except Exception:
         logger.exception("Couldn't plan the Hugging Face downloads, so the models are attached")
@@ -1305,12 +1303,12 @@ def _default_ids(body: dict[str, Any]) -> dict[str, str]:
     return ids
 
 
-def _model_ids(value: Any) -> set[str]:
-    """The local models the artist chose not to attach. Raises SubmitError."""
+def _model_ids(value: Any, field_name: str = "excludedModels") -> set[str]:
+    """Validate a list of model IDs from the panel."""
     if value is None:
         return set()
     if not isinstance(value, list) or not all(isinstance(name, str) for name in value):
-        raise SubmitError("excludedModels must be a list of model IDs.")
+        raise SubmitError(f"{field_name} must be a list of model IDs.")
     return set(value)
 
 
@@ -1397,6 +1395,7 @@ async def _build_bundle(
     parameters = _string_map(body.get("parameters"), "parameters")
     assets = _attachments(body.get("attachments"))
     excluded_models = _model_ids(body.get("excludedModels"))
+    expected = _model_ids(body.get("plannedDownloads"), "plannedDownloads")
     excluded_nodes = _pack_names(body.get("excludedNodes"))
     requirements = host_requirements(body.get("hostRequirements"))
     description = job_description(body.get("description"))
@@ -1457,14 +1456,13 @@ async def _build_bundle(
             write_private_text(bundle_dir / SUBMISSION_MARKER, "")
         except OSError:
             logger.warning("Couldn't mark %s to delete after submitting", _log_value(bundle_dir))
-    # Models that are public on Hugging Face are left out of the attachments, and the worker
-    # downloads them. This comes before the artist's removals: a model that the worker downloads
-    # isn't an attachment, so a removal of it from an older panel is ignored, since it would only
-    # leave the job without the model.
-    await asyncio.to_thread(
-        _plan_hf_downloads, prepared, body, workflow, template, bundle_dir, config
-    )
+    # Respect removals even if a model changed from attached to downloadable since preview.
     _exclude_local_models(prepared, excluded_models, workflow)
+    await asyncio.to_thread(_plan_hf_downloads, prepared, body, template, bundle_dir, config)
+    for key in sorted(expected.intersection(prepared.local_models)):
+        prepared.warnings.append(
+            f"Attaching {key} because its planned Hugging Face download fell back to upload."
+        )
     _exclude_local_nodes(prepared, excluded_nodes)
     # The job ignores attached packs with Attach Custom Nodes off, so they aren't uploaded.
     attach_nodes = _attaches_nodes(definitions, parameters)

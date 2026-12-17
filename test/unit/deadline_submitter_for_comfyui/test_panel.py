@@ -243,15 +243,13 @@ def test_a_model_is_removed_by_its_folder_and_name(run_scenario):
     assert result["excludedModels"] == ["loras/shared.safetensors"]
 
 
-def test_downloaded_models_are_listed_apart_and_cannot_be_removed(run_scenario):
-    """A model that the worker downloads from Hugging Face is not an attachment: it has its own
-    heading and size, and no remove button, since removing it would leave the job without it."""
+def test_downloaded_models_are_listed_apart_and_can_be_removed(run_scenario):
     result = run_scenario("downloaded-models")
     assert result["heading"] is True
     assert "checkpoints/sd15.safetensors (2.1 GB)" in result["downloadedRow"]
-    assert result["downloadedHasButton"] is False
+    assert result["downloadedHasButton"] is True
     assert result["attachedHasButton"] is True
-    assert result["excludedModels"] == []
+    assert result["excludedModels"] == result["planned"] == ["checkpoints/sd15.safetensors"]
     assert result["headingAfterClearing"] is False
 
 

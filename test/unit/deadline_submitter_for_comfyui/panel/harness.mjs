@@ -434,7 +434,7 @@ if (scenario === "answer-confirmation") {
   await ui.submit();
   result.excludedNodesAfterRestoring = api.calls.filter(({ path }) => path === "/deadline/jobs").at(-1).body.excludedNodes;
 } else if (scenario === "downloaded-models") {
-  // Models that the worker downloads from Hugging Face are listed apart, and have no remove button.
+  // Models that the worker downloads from Hugging Face are listed apart, and support removal like uploads.
   installDom();
   const container = new NodeStub("div");
   const rows = () => descendants(container).filter((node) => node.tag === "li");
@@ -459,9 +459,11 @@ if (scenario === "answer-confirmation") {
   const attachedRow = rows().find((row) => row.attributes.title === "/models/loras/style.safetensors");
   result.attachedHasButton = attachedRow.children.some((child) => child.tag === "button");
   result.heading = text(container).includes("Downloaded from Hugging Face on the worker");
+  downloaded.children.find((child) => child.tag === "button").listeners.click();
   await ui.submit();
   await settle();
   result.excludedModels = api.calls.filter(({ path }) => path === "/deadline/jobs").at(-1).body.excludedModels;
+  result.planned = api.calls.filter(({ path }) => path === "/deadline/jobs").at(-1).body.plannedDownloads;
   state.plan.downloadedModels = [];
   view.render(["advanced"]);
   result.headingAfterClearing = text(container).includes("Downloaded from Hugging Face");

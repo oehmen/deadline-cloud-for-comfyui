@@ -233,16 +233,21 @@ def test_a_template_without_the_hook_attaches_its_models(comfy, monkeypatch, mod
     assert sorted(attached(bundle)) == sorted(str(p) for p in models.values())
 
 
-def test_removing_a_downloaded_model_from_an_older_panel_does_not_drop_it(
-    comfy, monkeypatch, models
-) -> None:
-    """The panel doesn't offer to remove a downloaded model. A request that does anyway is ignored,
-    since removing it would leave the job without the model: it is neither attached nor downloaded.
-    """
-    bundle = build(comfy, monkeypatch, Head(GOOD), excludedModels=["vae/vae.safetensors"])
-    assert [e["name"] for e in downloads(bundle)] == ["sd15.safetensors", "vae.safetensors"]
+def test_removal_precedes_matching_even_for_a_stale_plan(comfy, monkeypatch, models) -> None:
+    head = Head(GOOD)
+    bundle = build(comfy, monkeypatch, head, excludedModels=["vae/vae.safetensors"])
+    assert [e["name"] for e in downloads(bundle)] == ["sd15.safetensors"]
+    assert head.calls == [("sd15.safetensors", None)]
     assert str(models["vae"]) not in attached(bundle)
-    assert bundle.warnings == []
+    assert any("vae.safetensors won't be attached" in w for w in bundle.warnings)
+
+
+def test_plan_explains_skips_and_bundle_warns_on_fallback(comfy, monkeypatch, models) -> None:
+    result = plan(comfy, monkeypatch, Head({}))
+    assert any("vae/vae.safetensors" in w and "Hugging Face" in w for w in result["warnings"])
+    bundle = build(comfy, monkeypatch, Head({}), plannedDownloads=["vae/vae.safetensors"])
+    assert str(models["vae"]) in attached(bundle)
+    assert any("vae/vae.safetensors" in w and "upload" in w for w in bundle.warnings)
 
 
 def test_a_removed_attached_model_is_still_left_out(comfy, monkeypatch, models) -> None:

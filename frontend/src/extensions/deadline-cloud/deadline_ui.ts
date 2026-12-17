@@ -111,8 +111,7 @@ interface Plan {
   // id is the model's folder and name, such as checkpoints/sd.safetensors. Two models can share a
   // name in different folders.
   localModels?: { id: string; name: string; directory: string | null; path: string }[];
-  // The models the worker downloads from Hugging Face, so they aren't in localModels and the
-  // artist can't remove them. size is in bytes.
+  // Downloads are listed separately from uploads. Size is in bytes.
   downloadedModels?: { id: string; name: string; directory: string | null; path: string; size: number; repo: string }[];
   localNodes?: LocalNode[];
   warnings?: string[];
@@ -1235,6 +1234,7 @@ function bundleRequest() {
     hostRequirements: hostForm ? requirementsFromForm(hostForm) : undefined,
     attachments: attachments(),
     excludedModels: excludedModels(),
+    plannedDownloads: plan?.downloadedModels?.map((model) => model.id),
     excludedNodes: excludedNodes(),
   };
 }
@@ -2829,7 +2829,7 @@ function renderHostRequirements() {
 
 function excludedModels(): string[] {
   const { removed } = attachmentEdits();
-  return (state.plan?.localModels ?? [])
+  return [...(state.plan?.localModels ?? []), ...(state.plan?.downloadedModels ?? [])]
     .filter((model) => removed.has(model.path))
     .map((model) => model.id);
 }
@@ -2930,13 +2930,14 @@ function attachmentItem(
   onRemove: () => void,
   onRestore: () => void,
   // A file listed under its folder.
-  nested = false
+  nested = false,
+  title = path
 ) {
   const removed = attachmentEdits().removed.has(path);
   const className = [nested ? "dl-nested" : null, removed ? "dl-removed" : null].filter(Boolean);
   return h(
     "li",
-    { title: path, className: className.join(" ") || null },
+    { title, className: className.join(" ") || null },
     icon(iconName),
     h("span", { className: "dl-path" }, text),
     removed
@@ -3126,11 +3127,14 @@ function renderAttachmentList() {
           "ul",
           { className: "dl-files", "data-dl-scroll": "downloaded" },
           downloadedModels.map((model) =>
-            h(
-              "li",
-              { title: `${model.repo}\n${model.path}` },
-              icon("cloud-download"),
-              h("span", { className: "dl-path" }, `${model.id} (${formatSize(model.size)})`)
+            attachmentItem(
+              `${model.id} (${formatSize(model.size)})`,
+              model.path,
+              "cloud-download",
+              toggleFound(model, true),
+              toggleFound(model, false),
+              false,
+              `${model.repo}\n${model.path}`
             )
           )
         )
