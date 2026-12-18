@@ -95,7 +95,8 @@ MATCHED = [(1, 1), (2, 2), (3, 2)]
 def matched_lists() -> Case:
     """Lists that meet indirectly: the prompts reach the sampler through a text encoder, as CLIP
     Text Encode's conditioning reaches KSampler's positive, and meet the seeds there. ComfyUI
-    matches them one to one, the shorter list repeating its last item, and so does the job."""
+    matches them one to one, the shorter list repeating its last item, and so does the job. The
+    panel warns that they're matched one to one."""
     seed_nodes, seed_links = seeds()
     prompt_nodes, prompt_links = prompts()
     return Case(
@@ -111,6 +112,7 @@ def matched_lists() -> Case:
                 ("encode", 0, "sampler", "positive"),
             ],
         ),
+        paired=True,
         tasks=[{"seed": str(seed), "text": str(text)} for seed, text in MATCHED],
         images=[
             (

@@ -1,7 +1,7 @@
 # Troubleshooting
 
-For messages about workflows with lists, such as a Create List, and their tasks, see
-[Run lists as tasks](tasks.md#troubleshooting).
+For the value nodes' messages, and messages about workflows with lists, such as a Create List, and
+their tasks, see [Run lists as tasks](tasks.md#troubleshooting).
 
 - [In ComfyUI](#in-comfyui)
   - [The button or the panel doesn't appear](#the-button-or-the-panel-doesnt-appear)
@@ -20,7 +20,10 @@ For messages about workflows with lists, such as a Create List, and their tasks,
 
 - Restart ComfyUI after installing or upgrading, and reload the browser page.
 - Check that ComfyUI is 0.45 or later.
-- Check the ComfyUI server log for lines that start with `Deadline Cloud Submitter:`.
+- Check the ComfyUI server log for lines that start with `Deadline Cloud Submitter:`. When the
+  button and the panel appear but the **Int Values**, **Float Values**, **Text Values** and
+  **Combine Values** nodes don't, look for
+  `Deadline Cloud Submitter: failed to load the value nodes`.
 - With the Deadline Cloud submitter installer, check that its installation folder is still where
   you installed it. If you moved or deleted it, the log says "Deadline Cloud payload is missing at
   …". Run the submitter installer again.

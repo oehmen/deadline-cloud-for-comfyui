@@ -71,7 +71,9 @@ from .submit import (
     write_private_text,
 )
 from .tasks import (
+    COMBINE_VALUES,
     CREATE_LIST,
+    DEADLINE_NODES,
     SOURCE_NODES,
     Attached,
     TaskPlan,
@@ -160,7 +162,7 @@ class _Prepared:
     """What a workflow submits with, before the job bundle exists."""
 
     # How the workflow runs as tasks, with the workflow to submit: its lists marked when the
-    # template runs them as tasks.
+    # template runs them as tasks, and without the value nodes it doesn't split.
     tasks: TaskPlan
     # Job parameter values the submitter fills in. WorkflowFile isn't known until the bundle exists.
     values: dict[str, Any] = field(default_factory=dict)
@@ -214,7 +216,9 @@ def _installed_node_packs(workflow: dict[str, Any]) -> _InstalledNodes:
         import nodes
     except ImportError:
         return installed
-    for class_type in {node["class_type"] for node in workflow.values()}:
+    # The extension's own value nodes aren't attached: the submitter or the task script takes them
+    # out of the workflow.
+    for class_type in {node["class_type"] for node in workflow.values()} - set(DEADLINE_NODES):
         name = _custom_node_pack_name(nodes.NODE_CLASS_MAPPINGS.get(class_type))
         if name is None:
             continue
@@ -548,7 +552,7 @@ def _workflow_name(body: dict[str, Any]) -> str:
 def _has_lists(workflow: dict[str, Any]) -> bool:
     """Whether the workflow has nodes whose items could run as separate tasks."""
     return any(
-        isinstance(node, dict) and node.get("class_type") in SOURCE_NODES
+        isinstance(node, dict) and node.get("class_type") in (*SOURCE_NODES, COMBINE_VALUES)
         for node in workflow.values()
     )
 
@@ -582,6 +586,35 @@ def _list_io(class_type: str) -> tuple[bool, tuple[bool, ...]]:
         return False, ()
 
 
+# The node types whose OUTPUT_NODE couldn't be read, which are logged once.
+_unreadable_outputs: set[str] = set()
+
+
+def _is_output_node(class_type: str) -> bool | None:
+    """
+    Whether ComfyUI runs a node type as an output, as its OUTPUT_NODE says, and so runs the nodes
+    before it. None for a type this ComfyUI doesn't have, or whose OUTPUT_NODE can't be read,
+    which may be one on the workers.
+    """
+    try:
+        import nodes
+    except ImportError:
+        return None
+    try:
+        node_class = nodes.NODE_CLASS_MAPPINGS.get(class_type)
+        if node_class is None:
+            return None
+        return getattr(node_class, "OUTPUT_NODE", False) is True
+    except Exception:
+        if class_type not in _unreadable_outputs:
+            _unreadable_outputs.add(class_type)
+            logger.exception(
+                "Deadline Cloud Submitter: couldn't read whether %s is an output node",
+                _log_value(class_type),
+            )
+        return None
+
+
 def _prepare(
     body: dict[str, Any],
     workflow: dict[str, Any],
@@ -604,7 +637,12 @@ def _prepare(
     # A template without the TASK_VALUES line in its task script, or whose step has task
     # parameters of its own, runs the workflow as one task.
     tasks = plan_tasks(
-        workflow, input_dir, _list_io, split=supports_tasks(job_template), attached=attached
+        workflow,
+        input_dir,
+        _list_io,
+        split=supports_tasks(job_template),
+        attached=attached,
+        is_output=_is_output_node,
     )
     prepared = _Prepared(tasks=tasks, conda_channels=resolve_conda_channels(config))
     prepared.warnings.extend(tasks.warnings)
@@ -968,6 +1006,8 @@ def _plan(body: dict[str, Any], workflow: dict[str, Any], template: Path) -> dic
         "queueValues": (
             {CONDA_CHANNELS_PARAMETER: prepared.conda_channels} if prepared.conda_channels else {}
         ),
+        # The warning, also in warnings, that lists run in pairs, which the popover shows whole.
+        "pairingWarning": prepared.tasks.pairing_warning,
         "attachments": {
             "filenames": [str(path) for path in assets.filenames],
             "directories": [str(path) for path in assets.directories],
@@ -1748,7 +1788,9 @@ def _name_local_run(json_data: Any) -> Any:
         # ComfyUI's nodes module, which has loaded by the time prompts are queued.
         if CREATE_LIST not in getattr(sys.modules.get("nodes"), "NODE_CLASS_MAPPINGS", {}):
             return json_data
-        named = name_local_outputs(prompt, folder_paths.get_input_directory(), _list_io)
+        named = name_local_outputs(
+            prompt, folder_paths.get_input_directory(), _list_io, _is_output_node
+        )
     except SubmitError as e:
         # The node reports it when the prompt runs.
         logger.debug("Deadline Cloud Submitter: not naming the outputs: %s", _log_value(e))

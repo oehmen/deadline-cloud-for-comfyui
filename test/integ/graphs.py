@@ -135,3 +135,49 @@ def saved_images(history: dict[str, Any], comfy: ComfyUI, node_id: str) -> list[
 def output_names(directory: Path, paths: list[Path]) -> list[str]:
     """The paths relative to an output directory, as POSIX paths."""
     return [path.relative_to(directory).as_posix() for path in paths]
+
+
+_PREVIEW = """(id) => {
+    const node = window.app.graph.getNodeById(Number(id));
+    const widget = node.widgets.find((widget) => widget.name === "preview");
+    if (!widget) return null;
+    // The line the node draws on the canvas, captured from a stand-in drawing context.
+    let drawn = null;
+    const context = {
+        save() {}, restore() {}, fillText(text) { drawn = text; },
+        measureText: () => ({ width: 0 }),
+    };
+    widget.draw(context, node, 10000, 0, 20);
+    return drawn;
+}"""
+
+_NODE = """(id) => {
+    const node = window.app.graph.getNodeById(Number(id));
+    return {
+        inputs: node.inputs.map((slot) => slot.name),
+        outputs: node.outputs.map((slot) => [slot.name, String(slot.type)]),
+        hidden: node.widgets.filter((widget) => widget.hidden).map((widget) => widget.name),
+    };
+}"""
+
+_SET_WIDGET = """([id, name, value]) => {
+    const node = window.app.graph.getNodeById(Number(id));
+    const widget = node.widgets.find((widget) => widget.name === name);
+    widget.value = value;
+    widget.callback?.(value, window.app.canvas, node);
+}"""
+
+
+def node_preview(page: Page, node_id: str) -> str | None:
+    """The preview line a value node draws, as it would draw it now."""
+    return page.evaluate(_PREVIEW, node_id)
+
+
+def node_layout(page: Page, node_id: str) -> dict[str, Any]:
+    """A node's input names, its output names and types, and the widgets it hides."""
+    return page.evaluate(_NODE, node_id)
+
+
+def set_widget(page: Page, node_id: str, name: str, value: Any) -> None:
+    """Sets a widget's value as editing it does, running its callback."""
+    page.evaluate(_SET_WIDGET, [node_id, name, value])

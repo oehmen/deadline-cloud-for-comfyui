@@ -807,6 +807,34 @@ if (scenario === "stale-warnings") {
   result.failed = parts();
   api.fetchApi = fetchApi;
 }
+if (scenario === "pairing-warning") {
+  // The popover shows the warning that lists run in pairs in full, and counts the others.
+  installDom();
+  const pairing = "Your lists are matched one to one.";
+  const other = "Not attaching style.pt.";
+  const parts = async (warnings, pairingWarning) => {
+    api.handlers["/deadline/plan"] = async (body) => ({ ...planFor(body), warnings, pairingWarning });
+    await ui.loadPlan(true);
+    const container = new NodeStub("div");
+    ui.__createView(container, ui.__popoverSections);
+    return container.children.at(-1).children.map(text);
+  };
+  result.withOthers = await parts([pairing, other, "Another warning."], pairing);
+  result.alone = await parts([pairing], pairing);
+  result.without = await parts([other], null);
+  // A workflow that can't be planned keeps the last plan, whose pairing warning isn't this one's.
+  await parts([pairing, other], pairing);
+  const fetchApi = api.fetchApi;
+  api.fetchApi = async (path, init) =>
+    path === "/deadline/plan"
+      ? { ok: false, status: 400, json: async () => ({ error: "This job is over Deadline Cloud's limits." }) }
+      : fetchApi.call(api, path, init);
+  await ui.loadPlan(true);
+  const container = new NodeStub("div");
+  ui.__createView(container, ui.__popoverSections);
+  result.failed = container.children.at(-1).children.map(text);
+  api.fetchApi = fetchApi;
+}
 if (scenario === "toolbar-button") {
   // The toolbar button opens the popover when logged in, and the panel otherwise.
   installDom();

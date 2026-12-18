@@ -277,11 +277,11 @@ def run_captured_job(submission: Submission, comfy: ComfyUI, work: Path, tasks: 
     # The template leaves the file empty when it has no folders to list, as for a workflow of
     # core nodes alone, with no models or custom nodes attached.
     text = configs[0].read_text(encoding="utf-8")
-    config = json.loads(text) if text.strip() else {}
+    model_paths = json.loads(text) if text.strip() else {}
     if model_root is not None:
-        assert config["attached_model_root_0"] == {"checkpoints": str(worker_model_root)}
+        assert model_paths["attached_model_root_0"] == {"checkpoints": str(worker_model_root)}
     else:
-        assert not any(key.startswith("attached_model_root_") for key in config), config
+        assert not any(key.startswith("attached_model_root_") for key in model_paths), model_paths
     return output_dir
 
 

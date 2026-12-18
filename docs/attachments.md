@@ -75,6 +75,8 @@ the conda environment's packages, such as `torch`, but a pack's own code, and an
 builds from source, runs as the job's user and can write wherever that user can.
 
 - A pack whose files can't be found on this machine isn't attached.
+- This extension isn't attached for its Int Values, Float Values, Text Values and Combine Values
+  nodes: [workers don't need them](tasks.md#workers-dont-need-the-nodes).
 - The job fails with the import error when a custom node doesn't load on the worker.
 - A job that uses one of a pack's nodes uploads the whole pack. The panel warns about a pack over
   1 GB or 10,000 files, such as one that downloads models into its own folder.
