@@ -2,10 +2,10 @@ name: Code Quality
 
 on:
   pull_request:
-    branches: ["main", "mainline", "release", "patch_*"]
+    branches: ["main", "mainline", "ods-main", "release", "patch_*"]
     types: [opened, synchronize, reopened, ready_for_review]
   push:
-    branches: ["main", "mainline"]
+    branches: ["main", "mainline", "ods-main"]
   workflow_call:
     inputs:
       branch:
