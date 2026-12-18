@@ -9,9 +9,11 @@ bridge.py. Background tasks report progress and results over the websocket.
 from __future__ import annotations
 
 import asyncio
+import copy
 import ipaddress
 import json
 import logging
+import os
 import platform
 import re
 import secrets
@@ -31,10 +33,12 @@ from aiohttp import web
 from server import PromptServer
 from yarl import URL
 
+from . import hf_models
 from .get_local_assets import (
     LocalAssets,
     find_workflow_local_models,
     get_local_assets,
+    model_id,
     model_name,
     node_pack_size,
     stage_local_models,
@@ -47,6 +51,7 @@ from .submit import (
     DEFAULT_WORKFLOW_NAME,
     PICKER_KINDS,
     SubmitError,
+    _workflow_nodes,
     check_cli_version,
     check_job_settings,
     check_parameter_values,
@@ -178,6 +183,8 @@ class _Prepared:
     attaches_models: bool = True
     found_models: set[str] = field(default_factory=set)
     removed_models: set[str] = field(default_factory=set)
+    # Downloaded models are available on the worker and need no missing-model warning.
+    hf_names: set[str] = field(default_factory=set)
     # The custom node packs the workflow uses, by folder or file name.
     local_nodes: dict[str, Path] = field(default_factory=dict)
     installed_nodes: _InstalledNodes | None = None
@@ -736,6 +743,72 @@ def _stage_prepared(
     )
 
 
+def _find_hf_downloads(
+    prepared: _Prepared,
+    body: dict[str, Any],
+    template_document: dict[str, Any],
+    config: dict[str, Any],
+    head: Any = None,
+) -> list[dict[str, Any]]:
+    """
+    The local models that the worker can download from Hugging Face instead: the ones whose node
+    has a Hugging Face URL and whose file matches it. Doesn't change anything. Empty when the
+    setting is off, the template can't load downloaded models, or the list is too long to embed.
+    """
+    mode = hf_models.match_mode(config)
+    if mode == "off" or not prepared.local_models:
+        return []
+    if not hf_models.supports_downloads(template_document):
+        return []
+    urls = hf_models.model_urls(_workflow_nodes(body.get("ui_workflow")))
+    if not any(hf_models.parse_hf_url(url) for url in urls.values()):
+        return []
+    cache = hf_models.HashCache(
+        Path(folder_paths.get_user_directory()) / "deadline_hf_hash_cache.json"
+    )
+    entries, skipped = hf_models.plan_downloads(
+        prepared.local_models,
+        prepared.model_directories,
+        urls,
+        mode,
+        token=hf_models.hf_token() if os.environ.get(hf_models.GATED_ENV_VAR) == "1" else None,
+        cache=cache,
+        head=head,
+    )
+    for key, reason in skipped.items():
+        logger.info("Attaching %s instead of downloading it from Hugging Face: %s", key, reason)
+        if head is not None:
+            prepared.warnings.append(f"Attaching {key}: {reason}.")
+    # The same check as when the bundle is written, so the plan doesn't promise a download that
+    # the bundle would turn back into an upload.
+    if (
+        head is not None
+        and entries
+        and not hf_models.apply_download_list(copy.deepcopy(template_document), entries)
+    ):
+        return []
+    return entries
+
+
+def _edit_hf_template(
+    document: dict[str, Any], prepared: _Prepared, body: dict[str, Any], config: dict[str, Any]
+) -> dict[str, Any]:
+    """Remove attachments only after embedding a valid worker download list."""
+    try:
+        entries = _find_hf_downloads(prepared, body, document, config)
+        if not entries or not hf_models.apply_download_list(document, entries):
+            return document
+    except Exception:
+        logger.exception("Couldn't plan the Hugging Face downloads, so the models are attached")
+        return document
+    for entry in entries:
+        key = model_id(entry["directory"], entry["name"])
+        prepared.local_models.pop(key, None)
+        prepared.model_directories.pop(key, None)
+        prepared.hf_names.add(entry["name"])
+    return document
+
+
 def _stage_local_models(
     models: dict[str, Path], directories: dict[str, str], model_dir: Path
 ) -> dict[str, Path]:
@@ -798,7 +871,7 @@ def _model_warnings(
     Warnings for loaded models that aren't attached, one for each reason. attached is by model
     ID. Only a model with no file on this machine gets the advice to put it in the models folder.
     """
-    names = {model_name(key) for key in attached}
+    names = {model_name(key) for key in attached} | prepared.hf_names
     unattached = [name for name in workflow_models(workflow) if name not in names]
     if not unattached:
         return []
@@ -995,8 +1068,11 @@ def _start(coroutine) -> None:
 
 def _plan(body: dict[str, Any], workflow: dict[str, Any], template: Path) -> dict[str, Any]:
     """Works out the panel's plan. It reads files, so it runs in a thread. Raises SubmitError."""
-    prepared = _prepare(body, workflow, template, load_config())
+    config = load_config()
+    prepared = _prepare(body, workflow, template, config)
     job_template = read_job_template(template)
+    # Show planned downloads separately. Removing a model skips both upload and download.
+    downloaded = _plan_downloaded_models(prepared, body, template, config)
     assets = _local_assets(workflow)
     return {
         "name": _workflow_name(body),
@@ -1029,7 +1105,10 @@ def _plan(body: dict[str, Any], workflow: dict[str, Any], template: Path) -> dic
                 "path": str(path),
             }
             for key, path in prepared.local_models.items()
+            if key not in downloaded
         ],
+        # Downloaded from Hugging Face on the worker when submitting, not attached.
+        "downloadedModels": list(downloaded.values()),
         "hostRequirements": template_host_requirements(job_template),
         # Attached when submitting, unless the artist turns off Attach Custom Nodes.
         "localNodes": [_local_node(name, path) for name, path in prepared.local_nodes.items()],
@@ -1038,6 +1117,37 @@ def _plan(body: dict[str, Any], workflow: dict[str, Any], template: Path) -> dic
         "warnings": [*prepared.warnings, *assets.warnings],
         "nodeWarnings": prepared.node_warnings,
     }
+
+
+def _plan_downloaded_models(
+    prepared: _Prepared, body: dict[str, Any], template: Path, config: dict[str, Any]
+) -> dict[str, dict[str, Any]]:
+    """
+    The panel's list of models that the job downloads from Hugging Face, by model ID. A failure
+    lists none, so the panel shows them as attached, which they are when the check can't be done.
+    """
+    try:
+        entries = _find_hf_downloads(
+            prepared, body, read_job_template(template), config, head=hf_models.cached_head
+        )
+    except Exception:
+        logger.exception("Couldn't check the Hugging Face models for the plan")
+        return {}
+    found: dict[str, dict[str, Any]] = {}
+    for entry in entries:
+        key = model_id(entry["directory"], entry["name"])
+        path = prepared.local_models.get(key)
+        if path is None:
+            continue
+        found[key] = {
+            "id": key,
+            "name": entry["name"],
+            "directory": entry["directory"],
+            "path": str(path),
+            "size": entry["size"],
+            "repo": entry["repo"],
+        }
+    return found
 
 
 def _local_node(name: str, path: Path) -> dict[str, Any]:
@@ -1239,12 +1349,12 @@ def _farm_region(body: dict[str, Any]) -> str | None:
     return region
 
 
-def _model_ids(value: Any) -> set[str]:
-    """The local models the artist chose not to attach. Raises SubmitError."""
+def _model_ids(value: Any, field_name: str = "excludedModels") -> set[str]:
+    """Validate a list of model IDs from the panel."""
     if value is None:
         return set()
     if not isinstance(value, list) or not all(isinstance(name, str) for name in value):
-        raise SubmitError("excludedModels must be a list of model IDs.")
+        raise SubmitError(f"{field_name} must be a list of model IDs.")
     return set(value)
 
 
@@ -1331,6 +1441,7 @@ async def _build_bundle(
     parameters = _string_map(body.get("parameters"), "parameters")
     assets = _attachments(body.get("attachments"))
     excluded_models = _model_ids(body.get("excludedModels"))
+    expected = _model_ids(body.get("plannedDownloads"), "plannedDownloads")
     excluded_nodes = _pack_names(body.get("excludedNodes"))
     requirements = host_requirements(body.get("hostRequirements"))
     description = job_description(body.get("description"))
@@ -1341,19 +1452,29 @@ async def _build_bundle(
     prepared = await asyncio.to_thread(_prepare, body, workflow, template, config, assets)
     tasks = prepared.tasks
     defined = {parameter.get("name") for parameter in definitions if isinstance(parameter, dict)}
-    bundle_dir, workflow_path = create_job_bundle(
-        template,
-        tasks.workflow,
-        _workflow_name(body),
-        _submissions_dir(),
-        requirements=requirements,
-        description=description,
-        edit=(
-            (lambda job_template: add_task_parameters(job_template, tasks))
-            if tasks.parameters
-            else None
-        ),
-    )
+    _exclude_local_models(prepared, excluded_models, workflow)
+    match = bool(prepared.local_models) and hf_models.match_mode(config) != "off"
+
+    def edit(document: dict[str, Any]) -> dict[str, Any]:
+        if tasks.parameters:
+            document = add_task_parameters(document, tasks)
+        if match:
+            document = _edit_hf_template(document, prepared, body, config)
+        return document
+
+    def build() -> tuple[Path, Path]:
+        return create_job_bundle(
+            template,
+            tasks.workflow,
+            _workflow_name(body),
+            _submissions_dir(),
+            requirements=requirements,
+            description=description,
+            edit=edit if tasks.parameters or match else None,
+        )
+
+    # Only matching may contact Hugging Face or hash large files.
+    bundle_dir, workflow_path = await asyncio.to_thread(build) if match else build()
     # Marked before the models are staged, so a bundle left by a crash while copying them is
     # still deleted.
     if submission:
@@ -1361,7 +1482,10 @@ async def _build_bundle(
             write_private_text(bundle_dir / SUBMISSION_MARKER, "")
         except OSError:
             logger.warning("Couldn't mark %s to delete after submitting", _log_value(bundle_dir))
-    _exclude_local_models(prepared, excluded_models, workflow)
+    for key in sorted(expected.intersection(prepared.local_models)):
+        prepared.warnings.append(
+            f"Attaching {key} because its planned Hugging Face download fell back to upload."
+        )
     _exclude_local_nodes(prepared, excluded_nodes)
     # The job ignores attached packs with Attach Custom Nodes off, so they aren't uploaded.
     attach_nodes = _attaches_nodes(definitions, parameters)

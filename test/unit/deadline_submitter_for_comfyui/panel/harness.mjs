@@ -432,6 +432,40 @@ if (scenario === "answer-confirmation") {
   result.packStatusAfterRestoring = text(ui.__renderers.status());
   await ui.submit();
   result.excludedNodesAfterRestoring = api.calls.filter(({ path }) => path === "/deadline/jobs").at(-1).body.excludedNodes;
+} else if (scenario === "downloaded-models") {
+  // Models that the worker downloads from Hugging Face are listed apart, and support removal like uploads.
+  installDom();
+  const container = new NodeStub("div");
+  const rows = () => descendants(container).filter((node) => node.tag === "li");
+  state.plan.localModels = [
+    { id: "loras/style.safetensors", name: "style.safetensors", directory: "loras", path: "/models/loras/style.safetensors" },
+  ];
+  state.plan.downloadedModels = [
+    {
+      id: "checkpoints/sd15.safetensors",
+      name: "sd15.safetensors",
+      directory: "checkpoints",
+      path: "/models/checkpoints/sd15.safetensors",
+      size: 2_132_696_762,
+      repo: "Comfy-Org/sd15",
+    },
+  ];
+  const view = ui.__createView(container, ["advanced"]);
+  view.render(["advanced"]);
+  const downloaded = rows().find((row) => row.attributes.title.includes("Comfy-Org/sd15"));
+  result.downloadedRow = text(downloaded);
+  result.downloadedHasButton = downloaded.children.some((child) => child.tag === "button");
+  const attachedRow = rows().find((row) => row.attributes.title === "/models/loras/style.safetensors");
+  result.attachedHasButton = attachedRow.children.some((child) => child.tag === "button");
+  result.heading = text(container).includes("Downloaded from Hugging Face on the worker");
+  downloaded.children.find((child) => child.tag === "button").listeners.click();
+  await ui.submit();
+  await settle();
+  result.excludedModels = api.calls.filter(({ path }) => path === "/deadline/jobs").at(-1).body.excludedModels;
+  result.planned = api.calls.filter(({ path }) => path === "/deadline/jobs").at(-1).body.plannedDownloads;
+  state.plan.downloadedModels = [];
+  view.render(["advanced"]);
+  result.headingAfterClearing = text(container).includes("Downloaded from Hugging Face");
 } else if (scenario === "same-name-models") {
   // A checkpoint and a LoRA share a file name. Removing one leaves the other attached.
   const model = (directory) => ({

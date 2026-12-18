@@ -243,6 +243,16 @@ def test_a_model_is_removed_by_its_folder_and_name(run_scenario):
     assert result["excludedModels"] == ["loras/shared.safetensors"]
 
 
+def test_downloaded_models_are_listed_apart_and_can_be_removed(run_scenario):
+    result = run_scenario("downloaded-models")
+    assert result["heading"] is True
+    assert "checkpoints/sd15.safetensors (2.1 GB)" in result["downloadedRow"]
+    assert result["downloadedHasButton"] is True
+    assert result["attachedHasButton"] is True
+    assert result["excludedModels"] == result["planned"] == ["checkpoints/sd15.safetensors"]
+    assert result["headingAfterClearing"] is False
+
+
 def test_host_requirement_values_without_a_checkbox_are_kept(run_scenario):
     """aarch64 has no checkbox, so CPU architecture stays a custom attribute with both values."""
     assert run_scenario("host-round-trip")["requirements"] == {

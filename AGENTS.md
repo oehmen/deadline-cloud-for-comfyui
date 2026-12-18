@@ -15,9 +15,26 @@ Start each source file with
 `# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.`; a unit
 test enforces this. ComfyUI is licensed under the GPL-3.0 and is an external
 dependency: do not bundle, vendor, or redistribute ComfyUI. Do not add model
-weights, sample images, or other third-party assets, or code that downloads
-them. Reference workflows may name the models they need; users supply those
-files.
+weights, sample images, or other third-party assets to the repository.
+Reference workflows may name the models they need; users supply those files.
+
+Exception on the ODS fork (`oehmen/deadline-cloud-for-comfyui`): the job may
+download a model on the worker from Hugging Face instead of uploading it as a
+job attachment (`hf_models.py` on the submitter, `hf_download.py` on the
+worker). Upstream rejects model-download code (aws-deadline PR #9). ODS keeps it
+on the fork because uploading tens of gigabytes of public models with every
+submission costs time and storage that a download on the worker does not. Keep
+the exception narrow:
+
+- Only a model that has a `https://huggingface.co/<owner>/<repo>/resolve/...`
+  URL on its workflow node and matches the local file qualifies. No other host,
+  and no model without a match.
+- The job pins the commit and lists the files. The worker checks the size and
+  the SHA-256 when it knows it.
+- The token is only read on the worker from AWS Secrets Manager with the queue
+  role. Never put it in a job parameter, in `openjd_env`, on a command line or
+  in a log.
+- Get maintainer approval before proposing this change upstream.
 
 Declare GitHub Actions permissions explicitly. Third-party actions use full
 commit SHA pins. Shared AWS Deadline Cloud workflows use

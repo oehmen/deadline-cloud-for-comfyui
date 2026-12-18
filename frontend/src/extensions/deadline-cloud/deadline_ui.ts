@@ -113,6 +113,8 @@ interface Plan {
   // id is the model's folder and name, such as checkpoints/sd.safetensors. Two models can share a
   // name in different folders.
   localModels?: { id: string; name: string; directory: string | null; path: string }[];
+  // Downloads are listed separately from uploads. Size is in bytes.
+  downloadedModels?: { id: string; name: string; directory: string | null; path: string; size: number; repo: string }[];
   localNodes?: LocalNode[];
   warnings?: string[];
   nodeWarnings?: string[];
@@ -1237,6 +1239,7 @@ function bundleRequest() {
     hostRequirements: hostForm ? requirementsFromForm(hostForm) : undefined,
     attachments: attachments(),
     excludedModels: excludedModels(),
+    plannedDownloads: plan?.downloadedModels?.map((model) => model.id),
     excludedNodes: excludedNodes(),
   };
 }
@@ -2830,7 +2833,7 @@ function renderHostRequirements() {
 
 function excludedModels(): string[] {
   const { removed } = attachmentEdits();
-  return (state.plan?.localModels ?? [])
+  return [...(state.plan?.localModels ?? []), ...(state.plan?.downloadedModels ?? [])]
     .filter((model) => removed.has(model.path))
     .map((model) => model.id);
 }
@@ -2931,13 +2934,14 @@ function attachmentItem(
   onRemove: () => void,
   onRestore: () => void,
   // A file listed under its folder.
-  nested = false
+  nested = false,
+  title = path
 ) {
   const removed = attachmentEdits().removed.has(path);
   const className = [nested ? "dl-nested" : null, removed ? "dl-removed" : null].filter(Boolean);
   return h(
     "li",
-    { title: path, className: className.join(" ") || null },
+    { title, className: className.join(" ") || null },
     icon(iconName),
     h("span", { className: "dl-path" }, text),
     removed
@@ -3047,6 +3051,7 @@ function renderAttachmentList() {
     }
   }
   const localModels = state.plan.localModels ?? [];
+  const downloadedModels = state.plan.downloadedModels ?? [];
   const localNodes = attachesNodes() ? state.plan.localNodes ?? [] : [];
   // Each change re-renders Submit too, which checks the job again.
   const remove = (row: Row) => () => {
@@ -3114,6 +3119,30 @@ function renderAttachmentList() {
   };
   const add = (kind: string, key: keyof PathLists) => () => chooseAttachments(kind, key);
   return [
+    downloadedModels.length
+      ? h(
+          "div",
+          { className: "dl-muted" },
+          "Downloaded from Hugging Face on the worker, not uploaded:"
+        )
+      : null,
+    downloadedModels.length
+      ? h(
+          "ul",
+          { className: "dl-files", "data-dl-scroll": "downloaded" },
+          downloadedModels.map((model) =>
+            attachmentItem(
+              `${model.id} (${formatSize(model.size)})`,
+              model.path,
+              "cloud-download",
+              toggleFound(model, true),
+              toggleFound(model, false),
+              false,
+              `${model.repo}\n${model.path}`
+            )
+          )
+        )
+      : null,
     localModels.length
       ? h(
           "ul",
