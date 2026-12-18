@@ -116,6 +116,9 @@ interface Plan {
   localNodes?: LocalNode[];
   warnings?: string[];
   nodeWarnings?: string[];
+  // The warning, also in warnings, that lists run in pairs rather than in every combination. The
+  // popover shows it whole.
+  pairingWarning?: string | null;
 }
 
 // A confirmation prompt the server relayed. Its answer names promptId, so it can't answer another.
@@ -3234,11 +3237,14 @@ function renderSubmitted({ name, jobId }: Submitted) {
 // The rest of the popover: why Submit can't proceed, its buttons, and the submission's row.
 function renderPopover() {
   const note = quickNote();
-  const warnings = planWarnings().length;
+  // The popover shows the warning that lists run in pairs in full, and counts the others.
+  const pairing = state.plan?.pairingWarning || null;
+  const warnings = planWarnings().filter((text) => text !== pairing).length;
   const submission = state.submission;
   const row = submission ? renderSubmission(submission) : state.submitted && renderSubmitted(state.submitted);
   return [
     note ? warning("dl-note", note) : null,
+    pairing && planWarnings().includes(pairing) ? warning("dl-note dl-pairing", pairing) : null,
     warnings ? warning("dl-note", `This job has ${plural(warnings, "warning")}. See Additional settings.`) : null,
     h(
       "div",

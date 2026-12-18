@@ -1,10 +1,10 @@
 specificationVersion: 'jobtemplate-2023-09'
 name: ComfyUI Workflow (comfy-cli)
 description: >
-  Runs a ComfyUI workflow headlessly with comfy-cli, as a task for each item of its lists. A job
-  environment starts ComfyUI once per session with comfy launch, loading the models and custom
-  nodes attached to the job, so every task in the session reuses the warm server. Each task sets
-  its items in the workflow and runs it with comfy run.
+  Runs a ComfyUI workflow headlessly with comfy-cli, as a task for each value of its lists, or
+  each combination. A job environment starts ComfyUI once per session with comfy launch, loading
+  the models and custom nodes attached to the job, so every task in the session reuses the warm
+  server. Each task sets its values in the workflow and runs it with comfy run.
 # Attach Custom Nodes is a BOOL parameter, which needs EXPR.
 extensions: ["EXPR"]
 
@@ -53,7 +53,7 @@ parameterDefinitions:
   default: "./output"
   description: >
     Choose the output directory. ComfyUI writes the outputs of Save nodes here, with each
-    task's items added to each file name prefix.
+    task's values added to each file name prefix.
 
 # Model Parameters
 - name: ModelDirectory
@@ -870,13 +870,25 @@ steps:
 
         # Put this task's values in the workflow. The ComfyUI Submitter marks each list it splits with
         # _meta keys: its task parameter, the parameter's value for each of its items, what file
-        # names show for each, and each item's number when the job leaves some of them out.
+        # names show for each, and each item's number when the job leaves some of them out. Workers
+        # don't need the Deadline Cloud value nodes: each is replaced with a Create List of the
+        # task's value, which reaches its fields through a link, as in a local run, and Combine
+        # Values with what its inputs then are.
+        VALUE_NODES = ("DeadlineIntValues", "DeadlineFloatValues", "DeadlineTextValues")
+        COMBINE_OUTPUTS = "abcdefghijklmnop"
         # What file names show for each list's value in this task, by task parameter.
         shown = {}
         # The number, from 1, of each list's item in this task, by task parameter.
         numbers = {}
         # Each list's item in this task. The first task has the first item of every list.
         indices = []
+
+
+        def is_link(value):
+            return (
+                isinstance(value, list) and len(value) == 2
+                and isinstance(value[1], int) and not isinstance(value[1], bool)
+            )
 
 
         # This task's folders, removed when it ends, including when it's canceled.
@@ -940,6 +952,15 @@ steps:
             return os.path.relpath(folder, INPUT_DIR).replace(os.sep, "/")
 
 
+        def resolve(link, depth=0):
+            """What a link to Combine Values is in this task: the link or value of its input."""
+            source, output = str(link[0]), link[1]
+            if source not in combines or depth >= 64:
+                return link
+            upstream = workflow[source]["inputs"][COMBINE_OUTPUTS[output] if output >= 0 else ""]
+            return resolve(upstream, depth + 1) if is_link(upstream) else upstream
+
+
         try:
             for node_id, node in list(workflow.items()):
                 meta = node.get("_meta") or {}
@@ -953,7 +974,13 @@ steps:
                 listed = meta.get("deadline_numbers")
                 numbers[name] = index + 1 if listed is None else int(listed[index])
                 inputs = node["inputs"]
-                if node["class_type"] == "LoadImageDataSetFromFolder":
+                if node["class_type"] in VALUE_NODES:
+                    # The same node ID, so what it connects to stays connected.
+                    workflow[node_id] = {
+                        "class_type": "CreateList",
+                        "inputs": {"inputs.input0": meta["deadline_items"][index]},
+                    }
+                elif node["class_type"] == "LoadImageDataSetFromFolder":
                     # Load just the task's image, from a folder that holds only it, so it's loaded
                     # as a local run loads it.
                     inputs["folder"] = task_folder(meta["deadline_files"][index])
@@ -975,7 +1002,27 @@ steps:
             # run whole in every task.
             if shown.keys() != TASK_VALUES.keys():
                 raise ValueError(sorted(TASK_VALUES))
+            combines = {
+                node_id for node_id, node in workflow.items()
+                if (node.get("_meta") or {}).get("deadline_combine") is True
+            }
+            for node_id, node in workflow.items():
+                if node_id not in combines:
+                    inputs = node.get("inputs", {})
+                    for key, value in list(inputs.items()):
+                        if is_link(value):
+                            inputs[key] = resolve(value)
+            for node_id in combines:
+                del workflow[node_id]
         except (AttributeError, IndexError, KeyError, TypeError, ValueError):
+            fail(MISMATCH)
+        # The ComfyUI Submitter takes out the value nodes and Combine Values it doesn't split, so one
+        # that's left, which this worker doesn't have, is from a workflow submitted another way.
+        if any(
+            node.get("class_type") in (*VALUE_NODES, "DeadlineCombineValues")
+            and not has_node(node["class_type"])
+            for node in workflow.values()
+        ):
             fail(MISMATCH)
 
         # A Save node that no list reaches saves once in a local run, so only the first task saves

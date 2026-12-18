@@ -83,6 +83,9 @@ class Case:
     images: list[tuple[str, Color | None]]
     # The files the workflow loads from ComfyUI's input folder, relative to it.
     inputs: list[str] = field(default_factory=list)
+    # Whether lists meet outside Combine Values, so the panel and quick submit warn that they
+    # run one to one.
+    paired: bool = False
 
     @property
     def test_pack(self) -> bool:
@@ -90,7 +93,12 @@ class Case:
         return any(node.type.startswith("DeadlineTest") for node in self.nodes.values())
 
 
-# The popover's line that counts the plan's warnings, which it doesn't show.
+# The one warning a job gets when its lists meet outside Combine Values. It doesn't stop Submit.
+PAIRING_WARNING = (
+    "Your lists are matched one to one (first with first, second with second), not in every "
+    "combination. To run every combination, connect them through a Combine Values custom node."
+)
+# The popover's line that counts the plan's other warnings, which it doesn't show.
 WARNING_COUNT = re.compile(r"^This job has [0-9]+ warnings?\. See Additional settings\.$")
 
 # The panel's drawers, unchanged by lists: there's no Tasks section.
@@ -98,25 +106,31 @@ DRAWERS = ["Job Properties", "Job submission settings", "Advanced settings"]
 INNER_DRAWERS = ["Attachments", "Timeouts", "Host requirements"]
 
 
-def check_panel(panel: Locator) -> None:
+def check_panel(panel: Locator, case: Case) -> None:
     """The panel once it has read the workflow: the same drawers as for a workflow without lists,
-    with no Tasks section, and Submit on."""
+    with no Tasks section, and under Job name the pairing warning in full, only when lists meet
+    outside Combine Values, with Submit on."""
     titles = "details.dl-section > summary .dl-grow"
     expect(panel.locator(titles)).to_have_text([*DRAWERS, *INNER_DRAWERS])
     expect(panel.get_by_text("Tasks", exact=True)).to_have_count(0)
     expect(panel.get_by_role("button", name="Submit to Deadline Cloud")).to_be_enabled()
-    expect(panel.locator(".dl-status").get_by_label("Job name")).to_be_visible()
+    status = panel.locator(".dl-status")
+    expect(status.get_by_label("Job name")).to_be_visible()
+    expect(status.get_by_text(PAIRING_WARNING, exact=True)).to_have_count(int(case.paired))
 
 
 def quick_submit(page: Page, comfy: ComfyUI, case: Case) -> Submission:
-    """Submits from the quick submit popover, without warnings, after checking the side panel.
-    The popover's confirmation names the job and the job ID it created."""
+    """Submits from the quick submit popover, after checking the side panel. When lists meet
+    outside Combine Values, both show the pairing warning in full, and Submit stays on. The
+    popover's confirmation names the job and the job ID it created."""
     job_name = f"Tasks {case.id}"
-    check_panel(open_panel(page))
+    check_panel(open_panel(page), case)
     popover = open_popover(page)
     popover.get_by_label("Job name").fill(job_name)
     button = popover.get_by_role("button", name="Submit", exact=True)
     expect(button).to_be_enabled()
+    expect(popover.get_by_text(PAIRING_WARNING, exact=True)).to_have_count(int(case.paired))
+    # The count line counts only the other warnings, and there are none.
     expect(popover.get_by_text(WARNING_COUNT)).to_have_count(0)
     button.click()
     row = popover.locator(".dl-pop-status [data-role='submitted']")

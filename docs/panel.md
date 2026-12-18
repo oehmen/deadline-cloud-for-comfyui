@@ -15,7 +15,8 @@ you change in one is the other's too.
 - **Additional settings** opens the whole panel. It isn't the panel's **Advanced settings** section.
 - When something has to be set or fixed first, a note says what, and **Submit** stays off until
   then. When the panel has warnings about the workflow, a line says how many; the panel lists them
-  under **Job name**.
+  under **Job name**. The warning that the workflow's
+  [lists are matched one to one](tasks.md#how-lists-combine) is shown in full, and isn't counted.
 - When you aren't logged in, or your credentials don't work, **Submit to Deadline Cloud** opens the
   panel instead, with **Job submission settings** open.
 - Escape or a click outside closes the popover, except while a question is waiting for an answer.

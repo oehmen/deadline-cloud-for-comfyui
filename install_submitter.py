@@ -55,7 +55,7 @@ BOTO3_REQUIREMENT = "boto3>={}".format(".".join(map(str, MIN_BOTOCORE_VERSION)))
 FRONTEND_DIR = Path("frontend")
 PACKAGE_DIR = Path("src", "deadline", "comfyui_submitter")
 WEB_DIR = PACKAGE_DIR / "web"
-PANEL_FILES = ("deadline_submit.js", "deadline_ui.js")
+PANEL_FILES = ("deadline_submit.js", "deadline_ui.js", "deadline_values.js", "value_preview.js")
 MIN_NODE_VERSION = (22,)
 
 # Everything a copied install has, relative to the checkout. A checkout can also hold local
@@ -80,6 +80,8 @@ RUNTIME_FILES = (
     PACKAGE_DIR / "routes.py",
     PACKAGE_DIR / "submit.py",
     PACKAGE_DIR / "tasks.py",
+    PACKAGE_DIR / "value_nodes.py",
+    PACKAGE_DIR / "values.py",
     # The panel that build_panel compiles. ComfyUI loads every script in the web folder, so other
     # JavaScript there, such as from an older build, isn't copied.
     *(WEB_DIR / name for name in PANEL_FILES),

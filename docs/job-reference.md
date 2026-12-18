@@ -42,8 +42,8 @@ your studio's own version instead, see [Custom job templates](configuration.md#c
   the workflow names, so the job never writes into the input folder, even when it's on shared
   storage.
 - Its step, `RunWorkflow`, runs the workflow with `comfy run`, in one task, or in a task for each
-  item of its [lists](#workflows-with-lists). Each task checks that the workflow saved at least
-  one file in the **Output Directory**.
+  value, or each combination of values, of its [lists](#workflows-with-lists). Each task checks
+  that the workflow saved at least one file in the **Output Directory**.
 
 ## Workers
 
@@ -111,20 +111,30 @@ large model can take minutes without any. Raise it for long video workflows.
 
 ## Workflows with lists
 
-When a workflow has lists, such as the items wired into a **Create List** or the images in a
-**Load Image (from Folder)** folder, each item runs as its own task in the job's `RunWorkflow`
-step, and tasks run in parallel on as many workers as the queue's fleets provide. Locally, **Run**
-renders every item, as ComfyUI does with any list.
+To run a workflow with different seeds, cfg values, prompts or other values, add the extension's
+**Int Values**, **Float Values** or **Text Values** node, and connect it to the field to vary, such
+as KSampler's **seed**. Locally, **Run** renders every value, as ComfyUI does with any list. On
+Deadline Cloud, each value runs as its own task in the job's `RunWorkflow` step, and tasks run in
+parallel on as many workers as the queue's fleets provide. The items of a **Create List** and the
+images in a **Load Image (from Folder)** folder run as tasks the same way.
 
-- Lists that meet are matched one to one, first with first, as ComfyUI matches them locally, and
-  a shorter list repeats its last item.
-- Each task adds its items to every Save node's file name prefix, so tasks don't overwrite each
-  other: `ComfyUI_text-1_00001_.png`. A local **Run** uses the same names.
+- To render every combination of two or more lists, such as every seed with every cfg value,
+  connect them through **Combine Values**. Without it, lists that meet are matched one to one,
+  first with first, as ComfyUI matches them locally, and a shorter list repeats its last value.
+  The panel and the quick submit popover warn when lists are matched this way, but you can still
+  submit.
+- Each task adds its values to every Save node's file name prefix, so tasks don't overwrite each
+  other: `ComfyUI_seed-1_cfg-6.5_00001_.png`. A local **Run** uses the same names.
+- Workers don't need the value nodes or Combine Values: the task script replaces each value node
+  with a core Create List of the task's value, connects the fields after Combine Values to what its
+  inputs then are, and the job doesn't attach this extension as a custom node pack.
 - A job has up to 16 lists and 10,000 tasks.
 - When the lists can't be split into tasks that render what a local **Run** does, such as lists in
-  branches that never meet, the job runs them in one task, and the panel warns about it.
+  branches that never meet, the job runs them in one task, and the panel warns about it. A
+  **Combine Values** that a Save node uses can't run in one task, so the panel refuses the
+  workflow then.
 
-See [Run lists as tasks](tasks.md) for examples, output file names and troubleshooting.
+See [Run lists as tasks](tasks.md) for each node, examples, output file names and troubleshooting.
 
 ## Host requirements
 

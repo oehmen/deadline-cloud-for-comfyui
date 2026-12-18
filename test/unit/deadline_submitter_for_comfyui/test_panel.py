@@ -458,6 +458,21 @@ def test_a_workflow_that_cant_be_planned_doesnt_count_the_last_ones_warnings(run
     assert result["failed"] == ["This job is over Deadline Cloud's limits.", BUTTONS]
 
 
+def test_the_popover_shows_the_pairing_warning_in_full_and_counts_the_others(run_scenario):
+    """Lists matched one to one are easy to miss, so the popover says so, not just a count."""
+    result = run_scenario("pairing-warning")
+    pairing = "Your lists are matched one to one."
+    assert result["withOthers"] == [
+        pairing,
+        "This job has 2 warnings. See Additional settings.",
+        BUTTONS,
+    ]
+    assert result["alone"] == [pairing, BUTTONS]
+    assert result["without"] == ["This job has 1 warning. See Additional settings.", BUTTONS]
+    # Nor does it show the last workflow's while this one can't be planned.
+    assert result["failed"] == ["This job is over Deadline Cloud's limits.", BUTTONS]
+
+
 def test_the_toolbar_button_opens_the_panel_unless_logged_in(run_scenario):
     """Logging in, or fixing the credentials, happens in the panel's Job submission settings."""
     result = run_scenario("toolbar-button")

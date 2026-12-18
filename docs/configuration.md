@@ -94,5 +94,6 @@ A workflow's [lists](tasks.md) run as tasks only when a step's task script has t
 The extension adds a task parameter for each list to that step, and passes each task's values to
 its script as `NAME=VALUE` arguments, so base the step on the extension's `RunWorkflow`. Otherwise
 the lists run whole, in one task, or in each task of a step with task parameters of its own, and
-the panel warns about it. See
+the panel warns about it. A workflow with a **Combine Values** that a Save node uses can't be
+submitted with such a template. See
 [When the job runs as one task](tasks.md#when-the-job-runs-as-one-task).
