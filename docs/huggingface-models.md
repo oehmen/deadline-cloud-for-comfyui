@@ -44,7 +44,10 @@ upload and download. Add it back if the worker needs it to run the workflow.
 
 Other selected models stay attached: a model that doesn't have a Hugging Face URL, that differs
 from the file on Hugging Face, that Hugging Face doesn't answer for, or whose URL is on another
-host. Civitai and other hosts aren't supported. A job template that doesn't have the
+host. So does a model in a folder that another folder type registers inside its own, such as
+Impact Subpack's `ultralytics/bbox`, which it lists as `ultralytics_bbox`: attached, its folder
+is mapped for both folder types on the worker, while a download is only in its own folder type.
+Civitai and other hosts aren't supported. A job template that doesn't have the
 `COMFYUI_HF_MODEL_PATHS` hook in its server environment, such as an old studio copy, keeps
 attaching its models.
 

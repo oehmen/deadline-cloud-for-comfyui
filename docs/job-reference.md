@@ -95,9 +95,22 @@ PATH parameters for the folders those models are loaded from. The worker uses th
 locations in ComfyUI's extra model paths configuration. Moving a model or changing its
 modification time can require hashing it again.
 
+When models are attached from where they are (the supplied template), other model folder types
+that are registered on this machine at or inside one of those folders are mapped to the same place
+under its mapped location, with no parameter of their own. For example, Impact Subpack's
+`ultralytics_bbox` is the `bbox` folder inside `ultralytics`: when a model is attached from
+`ultralytics`, `COMFYUI_MODEL_ROOTS` also maps `ultralytics_bbox` to a variable such as
+`COMFYUI_MODEL_ROOT_0_1: '{{Param.ComfyModelRoot0}}/bbox'`. A variable name that the template
+already uses keeps its value, and the folder takes the next free number. When there's no room in
+`COMFYUI_MODEL_ROOTS` for every folder type, the ones whose folder holds an attached model are kept
+first. A custom template that supports `COMFYUI_MODEL_ROOTS` needs no change for this.
+
 Older custom templates retain the staged `ModelDirectory` layout. Staging is also used when
-the source file's layout does not match its logical model name, or adding the folder parameters
-would exceed the template's parameter limit. Such submissions can still rehash unchanged models.
+the source file's layout does not match its logical model name, adding the folder parameters
+would exceed the template's parameter limit, or the list of attached model folders would exceed
+OpenJD's 2048 characters. Staged models are mapped only for the folder types they're found in,
+not for the folder types registered inside those folders. Such submissions can still rehash
+unchanged models.
 
 ## Timeouts
 
@@ -181,7 +194,7 @@ and Comfy Desktop keeps it in its own location. The bundle's folder is named
 | File | Contents |
 |---|---|
 | `template.yaml` | The job template, with the description and host requirements you set, and a task parameter for each of the workflow's [lists](#workflows-with-lists) |
-| `<workflow name>_api.json` | The workflow in API format |
+| `<workflow name>_api.json` | The workflow in API format, with its values [as your ComfyUI reads them](#the-workflows-values) |
 | `asset_references.yaml` | The files the job attaches |
 | `local_models/` | Staged models, when the template cannot map their original folders |
 | `local_nodes/` | The attached custom node packs |
@@ -193,3 +206,16 @@ The bundle is deleted once its job is created, or when you cancel. A failed subm
 kept, so you can look into it, and deleted once it's a day old, the next time ComfyUI starts or you
 submit. For who can read a bundle, see
 [Job bundles and the config file](security.md#job-bundles-and-the-config-file).
+
+### The workflow's values
+
+When ComfyUI runs a workflow, it converts a value of another type for an `INT`, `FLOAT`, `STRING`
+or `BOOLEAN` input, such as `0` for a `BOOLEAN`, which it reads as false. For a `BOOLEAN`, any text
+that isn't empty reads as true, including `"false"`, as it does in a local **Run**. A workflow can
+hold such values when a node's inputs changed after it was saved. The workers' `comfy run` checks
+each value's type before it runs the workflow, and refuses most of them. So
+`<workflow name>_api.json` holds each one as your ComfyUI converts it, and your saved workflow isn't
+changed.
+
+The extension reads the inputs' types from your ComfyUI and its custom nodes. The values of nodes
+that your ComfyUI doesn't have, and the values that it refuses, are left as they are.

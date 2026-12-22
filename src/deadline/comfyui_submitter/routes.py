@@ -46,7 +46,8 @@ from .get_local_assets import (
     workflow_file_inputs,
     write_asset_references,
 )
-from .model_paths import attach_model_paths
+from .model_paths import attach_model_paths, subfolder_types
+from .prompt_check import Conversion, InputTypes, check_prompt, declared_input_types
 from .submit import (
     DEFAULT_WORKFLOW_NAME,
     PICKER_KINDS,
@@ -72,6 +73,7 @@ from .submit import (
     template_defines_parameter,
     template_host_requirements,
     validate_api_workflow,
+    with_forward_slash_model_names,
     workflow_models,
     write_private_text,
 )
@@ -86,6 +88,7 @@ from .tasks import (
     name_local_outputs,
     plan_tasks,
     supports_tasks,
+    unsaved_outputs_warning,
 )
 
 logger = logging.getLogger(__name__)
@@ -167,7 +170,8 @@ class _Prepared:
     """What a workflow submits with, before the job bundle exists."""
 
     # How the workflow runs as tasks, with the workflow to submit: its lists marked when the
-    # template runs them as tasks, and without the value nodes it doesn't split.
+    # template runs them as tasks, without the value nodes it doesn't split, and with its values
+    # as this ComfyUI reads them.
     tasks: TaskPlan
     # Job parameter values the submitter fills in. WorkflowFile isn't known until the bundle exists.
     values: dict[str, Any] = field(default_factory=dict)
@@ -191,6 +195,9 @@ class _Prepared:
     node_warnings: list[str] = field(default_factory=list)
     # The packs the artist chose not to attach, by name.
     removed_nodes: set[str] = field(default_factory=set)
+    # The values in the workflow to submit that this ComfyUI reads as others, which the job runs
+    # as it reads them.
+    conversions: list[Conversion] = field(default_factory=list)
 
 
 @dataclass
@@ -622,6 +629,88 @@ def _is_output_node(class_type: str) -> bool | None:
         return None
 
 
+# The node types whose inputs couldn't be read, which are logged once.
+_unreadable_inputs: set[str] = set()
+
+
+def _comfyui_input_types() -> InputTypes:
+    """
+    Reads the type of each input that this ComfyUI declares for a node, as its validate_inputs
+    reads them: a V3 node's with the dynamic inputs it has. It reads none without ComfyUI's nodes
+    module, and none of a node type it doesn't have or whose inputs can't be read. Each node type's
+    INPUT_TYPES() is read once, so call it again for each workflow.
+    """
+    try:
+        import nodes
+    except ImportError:
+        return lambda class_type, inputs: None
+    # What gives a V3 node's inputs with the dynamic ones it has, given its INPUT_TYPES() and its
+    # inputs, and the V3 node base class.
+    finalize: Any = None
+    v3_base: Any = None
+    try:
+        from comfy_api.internal import _ComfyNodeInternal
+        from comfy_api.latest import _io
+
+        finalize, v3_base = _io.get_finalized_class_inputs, _ComfyNodeInternal
+    except (ImportError, AttributeError):
+        # A ComfyUI from before V3 nodes, or one that moved them: a V3 node's INPUT_TYPES then
+        # has its inputs without the dynamic ones.
+        finalize = None
+    # By node type: a V3 node's INPUT_TYPES(), which get_finalized_class_inputs copies rather than
+    # changes, or the input types of another node, which don't depend on its inputs. None for a
+    # node type that this ComfyUI doesn't have or whose INPUT_TYPES() raised.
+    read: dict[str, tuple[bool, Any] | None] = {}
+
+    def definition(class_type: str) -> tuple[bool, Any] | None:
+        node_class = nodes.NODE_CLASS_MAPPINGS.get(class_type)
+        if node_class is None:
+            return None
+        if finalize is not None and issubclass(node_class, v3_base):
+            return True, node_class.INPUT_TYPES()
+        return False, declared_input_types(node_class.INPUT_TYPES())
+
+    def input_types(class_type: str, inputs: Any) -> dict[str, Any] | None:
+        try:
+            if class_type not in read:
+                # Stays None when reading it raises, so it's read once either way.
+                read[class_type] = None
+                read[class_type] = definition(class_type)
+            found = read[class_type]
+            if found is None:
+                return None
+            is_v3, value = found
+            return declared_input_types(finalize(value, inputs)[0]) if is_v3 else value
+        except Exception as e:  # noqa: BLE001 - one node's definition mustn't stop the plan.
+            if class_type not in _unreadable_inputs:
+                _unreadable_inputs.add(class_type)
+                logger.warning(
+                    "Deadline Cloud Submitter: couldn't read the inputs of %s, so the job runs its "
+                    "values as the workflow holds them: %s",
+                    _log_value(class_type),
+                    _log_value(e),
+                )
+            return None
+
+    return input_types
+
+
+def _check_prompt(prepared: _Prepared) -> None:
+    """
+    Writes the values of the workflow to submit as this ComfyUI reads them before it runs a
+    prompt. The workers' comfy run checks the workflow before their ComfyUI sees it, and refuses
+    values that ComfyUI converts, such as 0 or "" for a BOOLEAN, which a workflow saved before
+    one of its nodes gained or lost a widget can hold. A failure submits the values as they are.
+    """
+    try:
+        checked = check_prompt(prepared.tasks.workflow, _comfyui_input_types())
+    except Exception:
+        logger.exception("Deadline Cloud Submitter: couldn't read the workflow's values")
+        return
+    prepared.tasks.workflow = checked.workflow
+    prepared.conversions = checked.conversions
+
+
 def _prepare(
     body: dict[str, Any],
     workflow: dict[str, Any],
@@ -652,7 +741,12 @@ def _prepare(
         is_output=_is_output_node,
     )
     prepared = _Prepared(tasks=tasks, conda_channels=resolve_conda_channels(config))
+    # The job runs the workflow's values as this ComfyUI reads them, as a local run does.
+    _check_prompt(prepared)
     prepared.warnings.extend(tasks.warnings)
+    # The job fails a task that saves nothing into the output folder, but only after it renders.
+    if unsaved := unsaved_outputs_warning(tasks, _is_output_node):
+        prepared.warnings.append(unsaved)
     prepared.values["OutputDir"] = folder_paths.get_output_directory()
     prepared.values["InputDir"] = str(input_dir)
     # A comfy package no newer than this ComfyUI, which the panel shows and the artist can change,
@@ -707,6 +801,9 @@ def _stage_prepared(
             prepared.model_directories,
             bundle_dir
             / ("template.json" if template.suffix.lower() == ".json" else "template.yaml"),
+            # The folder types inside an attached folder are mapped too, such as Impact
+            # Subpack's ultralytics_bbox inside ultralytics.
+            getattr(folder_paths, "folder_names_and_paths", {}),
         )
         if template is not None
         else None
@@ -763,11 +860,27 @@ def _find_hf_downloads(
     urls = hf_models.model_urls(_workflow_nodes(body.get("ui_workflow")))
     if not any(hf_models.parse_hf_url(url) for url in urls.values()):
         return []
+    # A model in a folder that another folder type registers inside its own, such as Impact
+    # Subpack's ultralytics_bbox inside ultralytics, stays attached, so that its root maps that
+    # folder type on the worker too. A download is only in its own folder type there.
+    folders = getattr(folder_paths, "folder_names_and_paths", {})
+    candidates: dict[str, Path] = {}
+    held: dict[str, str] = {}
+    for key, path in prepared.local_models.items():
+        others = (
+            subfolder_types(prepared.model_directories.get(key, ""), model_name(key), path, folders)
+            if hf_models.parse_hf_url(urls.get(key))
+            else []
+        )
+        if others:
+            held[key] = "the worker also loads it through " + ", ".join(others)
+        else:
+            candidates[key] = path
     cache = hf_models.HashCache(
         Path(folder_paths.get_user_directory()) / "deadline_hf_hash_cache.json"
     )
     entries, skipped = hf_models.plan_downloads(
-        prepared.local_models,
+        candidates,
         prepared.model_directories,
         urls,
         mode,
@@ -775,7 +888,7 @@ def _find_hf_downloads(
         cache=cache,
         head=head,
     )
-    for key, reason in skipped.items():
+    for key, reason in sorted({**held, **skipped}.items()):
         logger.info("Attaching %s instead of downloading it from Hugging Face: %s", key, reason)
         if head is not None:
             prepared.warnings.append(f"Attaching {key}: {reason}.")
@@ -1465,7 +1578,8 @@ async def _build_bundle(
     def build() -> tuple[Path, Path]:
         return create_job_bundle(
             template,
-            tasks.workflow,
+            # On Windows, with its model names written with /, as the workers list them.
+            with_forward_slash_model_names(tasks.workflow),
             _workflow_name(body),
             _submissions_dir(),
             requirements=requirements,

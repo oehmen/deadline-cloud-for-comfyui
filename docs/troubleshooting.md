@@ -10,6 +10,7 @@ their tasks, see [Run lists as tasks](tasks.md#troubleshooting).
   - [There's no file dialog](#theres-no-file-dialog)
   - [The Deadline Cloud CLI wasn't found](#the-deadline-cloud-cli-wasnt-found)
   - [Warnings about models or custom nodes](#warnings-about-models-or-custom-nodes)
+  - [A warning that nothing saves files](#a-warning-that-nothing-saves-files)
 - [On the workers](#on-the-workers)
   - [The job's tasks wait and don't start](#the-jobs-tasks-wait-and-dont-start)
   - [Task failures](#task-failures)
@@ -85,6 +86,37 @@ The warnings are under **Job name** in the panel. The popover says how many ther
   ComfyUI to 0.45 or later, or choose a release in **Conda Packages**. See
   [Conda Packages](panel.md#conda-packages).
 
+### A warning that nothing saves files
+
+"None of this workflow's outputs save files to ComfyUI's output folder, …": each task of the job
+returns the files the workflow saves into ComfyUI's output folder, and fails when there are none,
+after it has rendered. The warning names the workflow's outputs, each of which saves its files in
+ComfyUI's temp folder, or saves none, and says what to do:
+
+- A preview or a text display: Add a Save node, such as **Save Image**. These are core
+  **Preview Image**, **Preview as Text**, **Preview Audio**, **Preview Mask**, **Compare Images**,
+  **Preview 3D (Advanced)**, **Preview Splat** and **Preview Point Cloud**, and these custom
+  nodes: Custom-Scripts' **Show Text**, Crystools' **Show any value to console/display**,
+  **Preview from image** and **Load image with metadata**, KJNodes' **Preview Animation** and
+  **ImageAndMaskPreview**, Impact Pack's **SEGSPreview**, essentials' **Mask Preview** and
+  rgthree's **Image Comparer**. A renamed one has its type after its name, as in
+  `Enhanced #7 (Preview Image)`.
+- VideoHelperSuite's **Video Combine** with **save_output** off: Turn **save_output** on.
+- An Easy-Use node with **image_output** set to **Preview**, **Hide** or **None**: Set it to
+  **Save**.
+
+The warning suggests turning on a save option only for a node that another node feeds. A loader,
+such as Easy-Use's **Load Image (Base64)**, would save the image it loads, not what the job
+renders, so the warning names it but suggests only a Save node.
+
+The warning doesn't stop you submitting. It only shows when the panel knows that none of the
+outputs save files. Other previews and text displays, including other nodes of these packs, such
+as Crystools' **Preview from metadata** and rgthree's **Display Any**, get no warning, but a
+workflow that ends only in previews and text displays fails the same way.
+
+For "Only the job's first task saves files to ComfyUI's output folder, …", see
+[Run lists as tasks](tasks.md#troubleshooting).
+
 ## On the workers
 
 ### The job's tasks wait and don't start
@@ -103,8 +135,9 @@ Read the task's log in Deadline Cloud monitor. The job's own messages include:
 | "The requirements of … use pip options, paths or URLs that jobs don't install" | Change the pack's `requirements.txt`. See [requirements.txt](attachments.md#requirementstxt). |
 | "Couldn't install the requirements of …" or "The custom nodes' dependencies conflict" | Check the pip output in the log. Two packs can need versions of a package that can't be installed together. |
 | "The ComfyUI server didn't start within …" | Raise **Server Start Timeout** under **Advanced settings > Timeouts**. |
+| "Workflow has … validation error(s) against server", with a hint such as "node 40: adapt_denoise_steps: expected BOOLEAN, got int" | The worker's `comfy run` checks every node against the worker's ComfyUI and custom nodes before it runs the workflow, so the workflow can run in your ComfyUI and still fail here. A common cause is a value on a node that no output uses: `comfy run` checks it, but ComfyUI skips the node. Another is a version of a custom node pack on the workers that differs from this machine's, such as one that the job doesn't attach. Fix or remove the value or node that the hint names, or attach the pack. See [The workflow's values](job-reference.md#the-workflows-values). |
 | "The workflow didn't finish within the Workflow Timeout of … seconds." | Raise **Workflow Timeout**, or use a bigger worker. See [Timeouts](job-reference.md#timeouts). |
-| "The workflow produced no output files. Add a Save node, such as SaveImage." | Add a Save node, such as **Save Image**, to the workflow. |
+| "The workflow produced no output files. Add a Save node, such as SaveImage." | Add a Save node, such as **Save Image**, to the workflow, or turn on a node's save option. See [A warning that nothing saves files](#a-warning-that-nothing-saves-files). |
 
 A task on a Windows worker fails: see [Workers](job-reference.md#workers) and
 [Host requirements](job-reference.md#host-requirements).

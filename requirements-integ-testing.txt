@@ -3,6 +3,6 @@
 pytest-playwright == 0.*
 # Executes the captured job template and its real comfy-cli workload locally.
 openjd-cli == 0.8.*
-comfy-cli == 1.29.*
+comfy-cli == 1.32.*
 # Compare local and worker PNG pixels with the checked-in golden, ignoring PNG metadata.
 pillow == 13.*
