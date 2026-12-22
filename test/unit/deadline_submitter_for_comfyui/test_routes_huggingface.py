@@ -18,7 +18,7 @@ import yaml
 from deadline.comfyui_submitter import hf_models, submit
 from deadline.comfyui_submitter.hf_models import HFRef, HFRemote
 
-from .test_routes import _list_workflow, comfy
+from .test_routes import _impact_folders, _list_workflow, comfy
 
 COMMIT = "d31e04067066d92c55ece2b01748dcc337725d7a"
 SHA = "ead426278b49030e9da5df862994f25ce94ab2ee4df38b556ddddb3db093bf72"
@@ -414,3 +414,123 @@ def test_task_edit_precedes_matching_and_only_matching_leaves_the_loop(
     )
     assert "parameterSpace" in read_template(bundle)["steps"][0]
     assert bool(downloads(bundle)) == (mode == "size")
+
+
+# --- with the upstream changes that merge around the downloads ----------------------------------
+
+YOLO_URL = "https://huggingface.co/Bingsu/adetailer/resolve/main/face_yolov8m.pt"
+
+
+def _build_workflow(comfy, monkeypatch, workflow, ui_workflow, head: Head):
+    monkeypatch.setattr(hf_models, "head_remote", head)
+    monkeypatch.setattr(hf_models, "hf_token", lambda: None)
+    body = {"workflow": workflow, "ui_workflow": ui_workflow, "name": "hf"}
+    return asyncio.run(
+        comfy.routes._build_bundle(
+            body, workflow, submit.JOB_TEMPLATE, {"huggingface_match": "size"}, submission=False
+        )
+    )
+
+
+@pytest.mark.parametrize(
+    "name, downloaded",
+    [("bbox/face_yolov8m.pt", False), ("face_yolov8m.pt", True)],
+    ids=["in-a-subfolder-type", "at-the-root"],
+)
+def test_a_model_that_a_subfolder_type_lists_stays_attached(
+    comfy, monkeypatch, name, downloaded
+) -> None:
+    """
+    Impact Subpack lists bbox/face_yolov8m.pt from ultralytics_bbox, a folder inside ultralytics.
+    Attached, its root maps ultralytics_bbox on the worker too. Downloaded, it would only be in
+    ultralytics there, and the node would have no options.
+    """
+    root = _impact_folders(comfy)
+    model = root / name
+    model.parent.mkdir(parents=True, exist_ok=True)
+    (root / "bbox").mkdir(exist_ok=True)
+    (root / "segm").mkdir(exist_ok=True)
+    model.write_bytes(b"y" * 30)
+    workflow = {
+        "4": {"class_type": "UltralyticsDetectorProvider", "inputs": {"model_name": name}},
+        "9": {"class_type": "SaveImage", "inputs": {"filename_prefix": "x"}},
+    }
+    ui_workflow = {
+        "nodes": [
+            {
+                "id": 4,
+                "type": "UltralyticsDetectorProvider",
+                "properties": {
+                    "models": [{"name": name, "directory": "ultralytics", "url": YOLO_URL}]
+                },
+            }
+        ]
+    }
+    head = Head({"face_yolov8m.pt": HFRemote(30, None, COMMIT)})
+    bundle = _build_workflow(comfy, monkeypatch, workflow, ui_workflow, head)
+    assert [e["name"] for e in downloads(bundle)] == ([name] if downloaded else [])
+    if downloaded:
+        assert attached(bundle) == []
+        return
+    assert attached(bundle) == [str(model.resolve())]
+    # The root maps ultralytics_bbox to its bbox folder on the worker, as upstream does.
+    [environment] = read_template(bundle)["jobEnvironments"]
+    variables = environment["variables"]
+    mapped = {
+        folder: variables[variable]
+        for folder, variable in json.loads(variables["COMFYUI_MODEL_ROOTS"])
+    }
+    assert mapped["ultralytics"] == "{{Param.ComfyModelRoot0}}"
+    assert mapped["ultralytics_bbox"] == "{{Param.ComfyModelRoot0}}/bbox"
+    assert bundle.values["ComfyModelRoot0"] == str(root.resolve())
+    # Nothing is asked of Hugging Face for it, and the plan says why it's attached.
+    assert head.calls == []
+    monkeypatch.setattr(comfy.routes, "load_config", lambda: {"huggingface_match": "size"})
+    hf_models.clear_head_cache()
+    body = {"workflow": workflow, "ui_workflow": ui_workflow, "name": "hf"}
+    result = comfy.routes._plan(body, workflow, submit.JOB_TEMPLATE)
+    assert result["downloadedModels"] == []
+    assert f"Attaching ultralytics/{name}: the worker also loads it through ultralytics_bbox." in (
+        result["warnings"]
+    )
+
+
+def test_a_windows_model_name_is_downloaded_under_the_name_the_bundle_uses(
+    comfy, monkeypatch, models
+) -> None:
+    """
+    On Windows the bundle's workflow names a model in a subfolder with /, and the download links
+    the file under that name, so the worker lists the name that the workflow asks for.
+    """
+    monkeypatch.setattr(
+        comfy.routes,
+        "with_forward_slash_model_names",
+        lambda workflow: submit.with_forward_slash_model_names(workflow, "win32"),
+    )
+    model = models["checkpoints"].parent / "SD1.5" / "3d" / "toon.safetensors"
+    model.parent.mkdir(parents=True)
+    model.write_bytes(b"c" * 100)
+    windows_name = "SD1.5\\3d\\toon.safetensors"
+    workflow = {
+        "1": {"class_type": "CheckpointLoaderSimple", "inputs": {"ckpt_name": windows_name}},
+        "9": {"class_type": "SaveImage", "inputs": {"filename_prefix": "x"}},
+    }
+    ui_workflow = {
+        "nodes": [
+            {
+                "id": 1,
+                "type": "CheckpointLoaderSimple",
+                "properties": {
+                    "models": [{"name": windows_name, "directory": "checkpoints", "url": CKPT_URL}]
+                },
+            }
+        ]
+    }
+    bundle = _build_workflow(comfy, monkeypatch, workflow, ui_workflow, Head(GOOD))
+    written = json.loads(bundle.workflow_path.read_text(encoding="utf-8"))
+    assert written["1"]["inputs"]["ckpt_name"] == "SD1.5/3d/toon.safetensors"
+    assert [(e["directory"], e["name"]) for e in downloads(bundle)] == [
+        ("checkpoints", "SD1.5/3d/toon.safetensors")
+    ]
+    assert attached(bundle) == []
+    assert not any("toon.safetensors" in warning for warning in bundle.warnings)

@@ -327,6 +327,47 @@ def test_original_model_roots_use_mapped_paths_on_the_worker(tmp_path):
     assert all(value not in json.dumps(config) for value in raw.values())
 
 
+def test_folder_types_inside_a_model_root_are_mapped_on_the_worker(tmp_path):
+    """
+    Impact Subpack lists bbox/face_yolov8m.pt from ultralytics_bbox and loads it through
+    ultralytics, so the worker maps both. Only bbox/ is attached, so segm/ isn't on the worker.
+    """
+    from deadline.comfyui_submitter.model_paths import attach_model_paths
+
+    template = tmp_path / "template.yaml"
+    template.write_text(submit.JOB_TEMPLATE.read_text())
+    root = tmp_path / "workstation" / "ultralytics"
+    face = root / "bbox" / "face_yolov8m.pt"
+    face.parent.mkdir(parents=True)
+    face.write_bytes(b"synthetic model")
+    (root / "segm").mkdir()
+    folders = {
+        "ultralytics_bbox": ([str(root / "bbox")], {".pt"}),
+        "ultralytics_segm": ([str(root / "segm")], {".pt"}),
+        "ultralytics": ([str(root)], {".pt"}),
+    }
+    key = "ultralytics/bbox/face_yolov8m.pt"
+    assert attach_model_paths({key: face}, {key: "ultralytics"}, template, folders) is not None
+    document = yaml.safe_load(template.read_text())
+    # The root's own test has a quoted name, which a Windows run of this one can't make.
+    worker = tmp_path / "worker models 雪" / "ultralytics"
+    (worker / "bbox").mkdir(parents=True)
+    environment = environment_values(
+        tmp_path, {"ComfyModelRoot0": str(root)}, document, ComfyModelRoot0=str(worker)
+    )
+    subprocess.run(
+        ["bash", "-c", "set -euo pipefail\n" + enter_script("# ComfyUI can't read an empty")],
+        env={"PATH": os.environ["PATH"], **environment},
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert json.loads((tmp_path / "extra_model_paths.yaml").read_text()) == {
+        "attached_model_root_0": {"ultralytics": str(worker)},
+        "attached_model_root_1": {"ultralytics_bbox": f"{worker}/bbox"},
+    }
+
+
 def test_model_paths_map_every_attached_model_folder(tmp_path):
     """Folders outside the common ones, such as style_models, are mapped too."""
     attached = tmp_path / "attached models"
@@ -1941,6 +1982,33 @@ def test_a_task_whose_values_dont_match_its_workflow_fails(tmp_path, workflow, v
     assert code == 1
     assert MISMATCH in output
     assert ran == {}
+
+
+def test_a_task_runs_the_values_the_submitter_wrote_as_they_are(tmp_path):
+    """
+    The submitter writes the job's workflow with its values as the artist's ComfyUI reads them, so
+    the task script converts none, and needs no node definitions. A list's value for the task
+    reaches what it feeds through a link, from the Create List that takes the value node's place,
+    which comfy run doesn't check as a value.
+    """
+    workflow = {
+        "1": LOADER,
+        "5": int_values(1, 2),
+        "3": sampler(seed=["5", 0], cfg=7.5),
+        "40": {
+            "class_type": "ADE_AnimateDiffSamplingSettings",
+            "inputs": {"batch_offset": 0, "noise_type": "FreeNoise", "adapt_denoise_steps": False},
+        },
+        "9": save(["3", 0]),
+    }
+    plan = tasks.plan_tasks(workflow)
+    [parameter] = plan.parameters
+    code, output, ran = run_task(tmp_path, plan.workflow, {parameter.name: "2"})
+    assert code == 0, output
+    assert ran["40"] == plan.workflow["40"]
+    assert ran["3"]["inputs"] == {"seed": ["5", 0], "cfg": 7.5, "model": ["1", 0]}
+    assert ran["5"] == {"class_type": "CreateList", "inputs": {"inputs.input0": 2}}
+    assert type(ran["5"]["inputs"]["inputs.input0"]) is int
 
 
 def _object_info_server(answer: bytes = b"{}"):

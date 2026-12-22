@@ -79,6 +79,7 @@ RUNTIME_FILES = (
     PACKAGE_DIR / "hf_download.py",
     PACKAGE_DIR / "hf_models.py",
     PACKAGE_DIR / "model_paths.py",
+    PACKAGE_DIR / "prompt_check.py",
     PACKAGE_DIR / "routes.py",
     PACKAGE_DIR / "submit.py",
     PACKAGE_DIR / "tasks.py",

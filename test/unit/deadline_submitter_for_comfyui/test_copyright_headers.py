@@ -18,7 +18,8 @@ class FileMissingCopyRight(Exception):
 
 
 def _check_file(filename: Path) -> None:
-    with open(filename) as infile:
+    # Python source is UTF-8, whatever the platform's default encoding is.
+    with open(filename, encoding="utf-8") as infile:
         for lines_read, line in enumerate(infile, start=1):
             if _copyright_header_re.search(line):
                 return  # success
